@@ -12,21 +12,24 @@ public readonly record struct AdbDeviceRecord(string Serial, string State);
 /// </summary>
 public static class AdbFramingParser
 {
+    private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+
     /// <summary>
-    /// Parses a 4-byte ASCII hexadecimal length prefix into an integer payload length in [0, 65536].
+    /// Parses a 4-byte ASCII hexadecimal length prefix into an integer payload length in [0, 65535].
     /// </summary>
     public static bool TryParseHexLengthPrefix(ReadOnlySpan<byte> header4, out int payloadLength)
     {
-        if (header4.Length != 4)
+        if (header4.Length < 4)
         {
             payloadLength = 0;
             return false;
         }
 
+        ReadOnlySpan<byte> prefix = header4[..4];
         int value = 0;
-        for (int i = 0; i < 4; i++)
+        for (int i = 0; i < prefix.Length; i++)
         {
-            int nibble = ParseHexNibble(header4[i]);
+            int nibble = ParseHexNibble(prefix[i]);
             if (nibble < 0)
             {
                 payloadLength = 0;
@@ -36,18 +39,12 @@ public static class AdbFramingParser
             value = (value << 4) | nibble;
         }
 
-        if ((uint)value > 65536u)
-        {
-            payloadLength = 0;
-            return false;
-        }
-
         payloadLength = value;
         return true;
     }
 
     /// <summary>
-    /// Parses a UTF-8 <c>adb track-devices</c> payload into device serial/state records, ignoring malformed lines.
+    /// Parses a strict UTF-8 <c>adb track-devices</c> payload into device serial/state records, ignoring malformed lines.
     /// </summary>
     public static IReadOnlyList<AdbDeviceRecord> ParseTrackDevicesPayload(ReadOnlySpan<byte> utf8Payload)
     {
@@ -56,7 +53,16 @@ public static class AdbFramingParser
             return Array.Empty<AdbDeviceRecord>();
         }
 
-        string text = Encoding.UTF8.GetString(utf8Payload);
+        string text;
+        try
+        {
+            text = StrictUtf8.GetString(utf8Payload);
+        }
+        catch (DecoderFallbackException)
+        {
+            return Array.Empty<AdbDeviceRecord>();
+        }
+
         var records = new List<AdbDeviceRecord>();
 
         foreach (ReadOnlySpan<char> line in text.AsSpan().EnumerateLines())
@@ -67,9 +73,20 @@ public static class AdbFramingParser
                 continue;
             }
 
+            ReadOnlySpan<char> afterTab = line[(tabIndex + 1)..];
+            if (afterTab.IndexOf('\t') >= 0)
+            {
+                continue;
+            }
+
             ReadOnlySpan<char> serial = line[..tabIndex].Trim();
-            ReadOnlySpan<char> state = line[(tabIndex + 1)..].Trim();
+            ReadOnlySpan<char> state = afterTab.Trim();
             if (serial.IsEmpty || state.IsEmpty)
+            {
+                continue;
+            }
+
+            if (ContainsControlCharacter(serial) || ContainsControlCharacter(state))
             {
                 continue;
             }
@@ -78,6 +95,19 @@ public static class AdbFramingParser
         }
 
         return records;
+    }
+
+    private static bool ContainsControlCharacter(ReadOnlySpan<char> value)
+    {
+        foreach (char c in value)
+        {
+            if (char.IsControl(c))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static int ParseHexNibble(byte b) => b switch

@@ -81,6 +81,30 @@ public sealed class ScrcpyFrameParserTests
     }
 
     [Fact]
+    public void TryParseDeviceHeader_ValidatesEmptyFullLengthInvalidUtf8AndControlChars()
+    {
+        byte[] allNul = new byte[ScrcpyFrameParser.DeviceHeaderSize];
+        Assert.False(ScrcpyFrameParser.TryParseDeviceHeader(allNul, out string nulName));
+        Assert.Equal(string.Empty, nulName);
+
+        byte[] fullName = Encoding.ASCII.GetBytes(new string('A', ScrcpyFrameParser.DeviceHeaderSize));
+        Assert.True(ScrcpyFrameParser.TryParseDeviceHeader(fullName, out string parsedFullName));
+        Assert.Equal(new string('A', ScrcpyFrameParser.DeviceHeaderSize), parsedFullName);
+
+        byte[] invalidUtf8 = new byte[ScrcpyFrameParser.DeviceHeaderSize];
+        invalidUtf8[0] = 0xFF;
+        invalidUtf8[1] = 0xFE;
+        invalidUtf8[2] = 0x00;
+        Assert.False(ScrcpyFrameParser.TryParseDeviceHeader(invalidUtf8, out string invalidUtf8Name));
+        Assert.Equal(string.Empty, invalidUtf8Name);
+
+        byte[] controlChar = new byte[ScrcpyFrameParser.DeviceHeaderSize];
+        Encoding.UTF8.GetBytes("OnePlus\n12\0").CopyTo(controlChar, 0);
+        Assert.False(ScrcpyFrameParser.TryParseDeviceHeader(controlChar, out string controlName));
+        Assert.Equal(string.Empty, controlName);
+    }
+
+    [Fact]
     public void TryParsePacketHeader_RejectsZeroOrOversizedPackets()
     {
         byte[] truncated = new byte[ScrcpyFrameParser.PacketHeaderSize - 1];
@@ -114,6 +138,16 @@ public sealed class ScrcpyFrameParserTests
             FrameParseStatus.Ok,
             ScrcpyFrameParser.TryParsePacketHeader(keyframePacket, out ScrcpyPacketMeta keyframeMeta));
         Assert.Equal(new ScrcpyPacketMeta(987654UL, IsConfigPacket: false, IsKeyFrame: true, PacketSize: 4096), keyframeMeta);
+
+        byte[] maxConfigAndKeyframe = BuildPacketHeader(
+            ptsAndFlags: (1UL << 63) | (1UL << 62) | 424242UL,
+            packetSize: (uint)ScrcpyFrameParser.MaxFrameBytes);
+        Assert.Equal(
+            FrameParseStatus.Ok,
+            ScrcpyFrameParser.TryParsePacketHeader(maxConfigAndKeyframe, out ScrcpyPacketMeta maxMeta));
+        Assert.Equal(
+            new ScrcpyPacketMeta(424242UL, IsConfigPacket: true, IsKeyFrame: true, PacketSize: ScrcpyFrameParser.MaxFrameBytes),
+            maxMeta);
     }
 
     [Fact]

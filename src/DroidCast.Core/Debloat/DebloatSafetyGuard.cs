@@ -44,7 +44,8 @@ public static class DebloatSafetyGuard
         StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
-    /// Validates that <paramref name="packageName"/> is a syntactically safe dotted Android package identifier.
+    /// Validates that <paramref name="packageName"/> follows Android PackageParser segment rules:
+    /// at least two dot-separated segments, each starting with ASCII <c>[A-Za-z]</c> and containing only <c>[A-Za-z0-9_]</c>.
     /// </summary>
     public static bool IsValidPackageName(string? packageName)
     {
@@ -53,36 +54,40 @@ public static class DebloatSafetyGuard
             return false;
         }
 
-        if (packageName[0] == '.' || packageName[^1] == '.')
-        {
-            return false;
-        }
-
-        bool hasDot = false;
-        bool previousWasDot = false;
+        int segmentCount = 0;
+        int segmentLength = 0;
 
         foreach (char c in packageName)
         {
             if (c == '.')
             {
-                if (previousWasDot)
+                if (segmentLength == 0)
                 {
                     return false;
                 }
 
-                hasDot = true;
-                previousWasDot = true;
+                segmentLength = 0;
                 continue;
             }
 
-            previousWasDot = false;
-            if (!IsAllowedPackageChar(c))
+            if (segmentLength == 0)
+            {
+                if (!IsAsciiLetter(c))
+                {
+                    return false;
+                }
+
+                segmentCount++;
+            }
+            else if (!IsAsciiLetterOrDigitOrUnderscore(c))
             {
                 return false;
             }
+
+            segmentLength++;
         }
 
-        return hasDot;
+        return segmentLength > 0 && segmentCount >= 2;
     }
 
     /// <summary>
@@ -98,11 +103,12 @@ public static class DebloatSafetyGuard
                 Risk: DebloatRiskLevel.Caution);
         }
 
-        if (BootloopCriticalPackages.Contains(packageName))
+        string trimmed = packageName.Trim();
+        if (BootloopCriticalPackages.Contains(trimmed))
         {
             return new DebloatDecision(
                 Allowed: false,
-                Reason: $"Blocked: '{packageName}' is critical for system boot and device stability.",
+                Reason: $"Blocked: '{trimmed}' is critical for system boot and device stability.",
                 Risk: DebloatRiskLevel.CriticalBootloop);
         }
 
@@ -110,7 +116,7 @@ public static class DebloatSafetyGuard
         {
             return new DebloatDecision(
                 Allowed: false,
-                Reason: $"Rejected invalid or unsafe package identifier '{packageName}'.",
+                Reason: "Rejected: invalid or unsafe Android package identifier.",
                 Risk: DebloatRiskLevel.Caution);
         }
 
@@ -120,10 +126,12 @@ public static class DebloatSafetyGuard
             Risk: DebloatRiskLevel.Safe);
     }
 
-    private static bool IsAllowedPackageChar(char c) =>
+    private static bool IsAsciiLetter(char c) =>
         (c >= 'A' && c <= 'Z') ||
-        (c >= 'a' && c <= 'z') ||
+        (c >= 'a' && c <= 'z');
+
+    private static bool IsAsciiLetterOrDigitOrUnderscore(char c) =>
+        IsAsciiLetter(c) ||
         (c >= '0' && c <= '9') ||
-        c == '_' ||
-        c == '-';
+        c == '_';
 }

@@ -13,9 +13,10 @@ public sealed class AdbFramingParserTests
     [InlineData("0000", true, 0)]
     [InlineData("FFFF", true, 65535)]
     [InlineData("00ff", true, 255)]
+    [InlineData("001A0", true, 26)]
+    [InlineData("001AZZZZ", true, 26)]
     [InlineData("ZZZZ", false, 0)]
     [InlineData("12", false, 0)]
-    [InlineData("001A0", false, 0)]
     [InlineData("", false, 0)]
     public void TryParseHexLengthPrefix_Validates4HexDigits(string hexPrefix, bool expectedSuccess, int expectedLength)
     {
@@ -50,6 +51,29 @@ public sealed class AdbFramingParserTests
             records);
     }
 
+    [Fact]
+    public void ParseTrackDevicesPayload_ReturnsEmpty_OnEmptyOrInvalidUtf8()
+    {
+        Assert.Empty(AdbFramingParser.ParseTrackDevicesPayload(ReadOnlySpan<byte>.Empty));
+
+        byte[] invalidUtf8 = [0xFF, 0xFE, (byte)'\t', (byte)'d', (byte)'e', (byte)'v'];
+        Assert.Empty(AdbFramingParser.ParseTrackDevicesPayload(invalidUtf8));
+    }
+
+    [Fact]
+    public void ParseTrackDevicesPayload_SkipsMultiTabAndControlCharacterLines()
+    {
+        const string payload =
+            "extra\ttab\tdevice\n" +
+            "bad\u0007serial\tdevice\n" +
+            "serial\tbad\u001Bstate\n" +
+            "valid-serial\tdevice\n";
+
+        IReadOnlyList<AdbDeviceRecord> records = AdbFramingParser.ParseTrackDevicesPayload(Encoding.UTF8.GetBytes(payload));
+
+        Assert.Equal([new AdbDeviceRecord("valid-serial", "device")], records);
+    }
+
     [Property(MaxTest = 500)]
     public Property TryParseHexLengthPrefix_NeverThrowsOnArbitraryBytes(byte[]? headerBytes)
     {
@@ -57,7 +81,7 @@ public sealed class AdbFramingParserTests
         bool success = AdbFramingParser.TryParseHexLengthPrefix(span, out int payloadLength);
 
         bool valid = success
-            ? headerBytes is { Length: 4 } && payloadLength >= 0 && payloadLength <= 65536
+            ? headerBytes is { Length: >= 4 } && payloadLength >= 0 && payloadLength <= 65535
             : payloadLength == 0;
 
         return valid.ToProperty();

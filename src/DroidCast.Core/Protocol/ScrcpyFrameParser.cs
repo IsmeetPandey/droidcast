@@ -43,8 +43,10 @@ public static class ScrcpyFrameParser
     private const byte DisplayPowerOff = 0;
     private const byte DisplayPowerNormal = 2;
 
+    private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+
     /// <summary>
-    /// Parses the 64-byte NUL-terminated UTF-8 device name header.
+    /// Parses the 64-byte NUL-terminated strict UTF-8 device name header.
     /// </summary>
     public static bool TryParseDeviceHeader(ReadOnlySpan<byte> buffer, out string deviceName)
     {
@@ -57,7 +59,31 @@ public static class ScrcpyFrameParser
         ReadOnlySpan<byte> header = buffer[..DeviceHeaderSize];
         int nulIndex = header.IndexOf((byte)0);
         ReadOnlySpan<byte> nameSlice = nulIndex >= 0 ? header[..nulIndex] : header;
-        deviceName = Encoding.UTF8.GetString(nameSlice);
+        if (nameSlice.IsEmpty)
+        {
+            deviceName = string.Empty;
+            return false;
+        }
+
+        string decoded;
+        try
+        {
+            decoded = StrictUtf8.GetString(nameSlice);
+        }
+        catch (DecoderFallbackException)
+        {
+            deviceName = string.Empty;
+            return false;
+        }
+
+        string trimmed = decoded.Trim();
+        if (trimmed.Length == 0 || ContainsControlCharacter(trimmed))
+        {
+            deviceName = string.Empty;
+            return false;
+        }
+
+        deviceName = trimmed;
         return true;
     }
 
@@ -123,4 +149,17 @@ public static class ScrcpyFrameParser
     /// </summary>
     public static byte[] BuildSetDisplayPowerMessage(bool screenOn) =>
         [ControlMsgSetDisplayPower, screenOn ? DisplayPowerNormal : DisplayPowerOff];
+
+    private static bool ContainsControlCharacter(ReadOnlySpan<char> value)
+    {
+        foreach (char c in value)
+        {
+            if (char.IsControl(c))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
 }
