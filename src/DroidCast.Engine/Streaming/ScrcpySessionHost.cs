@@ -14,7 +14,7 @@ namespace DroidCast.Engine.Streaming;
 public sealed class ScrcpySessionHost : IAsyncDisposable
 {
     private const string RemoteServerPath = "/data/local/tmp/droidcast-server.jar";
-    private const string RemoteAbstractSocketName = "scrcpy";
+    private const string RemoteAbstractSocketName = "localabstract:scrcpy";
     private static readonly TimeSpan ConnectRetryTimeout = TimeSpan.FromSeconds(3);
     private static readonly TimeSpan ConnectRetryInterval = TimeSpan.FromMilliseconds(75);
 
