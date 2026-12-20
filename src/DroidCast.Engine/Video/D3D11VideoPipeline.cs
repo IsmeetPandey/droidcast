@@ -176,7 +176,8 @@ public sealed unsafe class D3D11VideoPipeline : IDisposable
         ReadOnlySpan<byte> nal,
         ScrcpyPacketMeta meta,
         double socketReadMs,
-        long mailboxOverwrites)
+        long mailboxOverwrites,
+        bool present = true)
     {
         if (nal.IsEmpty)
         {
@@ -195,7 +196,7 @@ public sealed unsafe class D3D11VideoPipeline : IDisposable
 
             if (sendResult == ffmpeg.AVERROR(ffmpeg.EAGAIN))
             {
-                t0 = DrainDecodedFrames(t0, meta, socketReadMs, mailboxOverwrites);
+                t0 = DrainDecodedFrames(t0, meta, socketReadMs, mailboxOverwrites, present);
                 sendResult = SendPacket(nal, meta);
             }
 
@@ -205,7 +206,7 @@ public sealed unsafe class D3D11VideoPipeline : IDisposable
                 return;
             }
 
-            DrainDecodedFrames(t0, meta, socketReadMs, mailboxOverwrites);
+            DrainDecodedFrames(t0, meta, socketReadMs, mailboxOverwrites, present);
         }
     }
 
@@ -228,7 +229,8 @@ public sealed unsafe class D3D11VideoPipeline : IDisposable
         long startTimestamp,
         ScrcpyPacketMeta meta,
         double socketReadMs,
-        long mailboxOverwrites)
+        long mailboxOverwrites,
+        bool present)
     {
         long t0 = startTimestamp;
         while (ffmpeg.avcodec_receive_frame(_codecCtx, _frame) == 0)
@@ -236,7 +238,10 @@ public sealed unsafe class D3D11VideoPipeline : IDisposable
             long t1 = Stopwatch.GetTimestamp();
             try
             {
-                PresentD3D11Frame(_frame);
+                if (present)
+                {
+                    PresentD3D11Frame(_frame);
+                }
             }
             finally
             {

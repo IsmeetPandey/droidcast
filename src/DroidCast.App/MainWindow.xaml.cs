@@ -31,7 +31,7 @@ public partial class MainWindow : Window
     private readonly DeviceStore _deviceStore;
     private readonly DebloatHistoryStore _historyStore;
     private readonly DebloatService _debloatService;
-    private readonly LatestFrameMailbox _mailbox;
+    private readonly OrderedPacketQueue _packetQueue;
     private readonly D3D11VideoPipeline _pipeline;
     private readonly DeviceLifecycleStateMachine _lifecycle;
     private readonly object _lifecycleLock = new();
@@ -69,7 +69,7 @@ public partial class MainWindow : Window
         _deviceStore = new DeviceStore();
         _historyStore = new DebloatHistoryStore();
         _debloatService = new DebloatService(_adb, _historyStore);
-        _mailbox = new LatestFrameMailbox();
+        _packetQueue = new OrderedPacketQueue(capacity: 64);
         _pipeline = new D3D11VideoPipeline();
         _lifecycle = new DeviceLifecycleStateMachine();
 
@@ -199,6 +199,7 @@ public partial class MainWindow : Window
                 }
 
                 _pipeline.Dispose();
+                _packetQueue.Dispose();
                 _deviceStore.Dispose();
                 _historyStore.Dispose();
                 _sessionGate.Dispose();
@@ -239,7 +240,7 @@ public partial class MainWindow : Window
 
         while (!ct.IsCancellationRequested)
         {
-            if (_mailbox.TryTakeLatest(frameBuffer, out ScrcpyPacketMeta meta, out int length, out double socketReadMs))
+            if (_packetQueue.WaitTake(frameBuffer, out ScrcpyPacketMeta meta, out int length, out double socketReadMs, out bool hasMore, ct))
             {
                 try
                 {
@@ -247,7 +248,8 @@ public partial class MainWindow : Window
                         frameBuffer.AsSpan(0, length),
                         meta,
                         socketReadMs,
-                        _mailbox.DroppedOverwriteCount);
+                        _packetQueue.DroppedPacketCount,
+                        present: !hasMore);
                     renderErrorSurfaced = false;
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -271,10 +273,6 @@ public partial class MainWindow : Window
 
                     Thread.Sleep(10);
                 }
-            }
-            else
-            {
-                Thread.Sleep(1);
             }
         }
     }
@@ -512,10 +510,12 @@ public partial class MainWindow : Window
                 return;
             }
 
-            var host = new ScrcpySessionHost(_adb, _mailbox);
+            var host = new ScrcpySessionHost(_adb, _packetQueue);
+            int bitRate = serial.Contains(':', StringComparison.Ordinal) ? 8_000_000 : 16_000_000;
             try
             {
-                await host.StartAsync(serial, serverPath, DefaultScrcpyPort, ct: ct).ConfigureAwait(false);
+                _packetQueue.Clear();
+                await host.StartAsync(serial, serverPath, DefaultScrcpyPort, bitRate: bitRate, ct: ct).ConfigureAwait(false);
                 ct.ThrowIfCancellationRequested();
                 _sessionHost = host;
                 lock (_lifecycleLock)

@@ -20,7 +20,8 @@ public sealed class ScrcpySessionHost : IAsyncDisposable
     private static readonly TimeSpan ForwardRemoveTimeout = TimeSpan.FromSeconds(2);
 
     private readonly IAdbClient _adb;
-    private readonly LatestFrameMailbox _mailbox;
+    private readonly LatestFrameMailbox? _mailbox;
+    private readonly OrderedPacketQueue? _packetQueue;
     private readonly StreamSessionStateMachine _stateMachine = new();
     private readonly object _stateLock = new();
     private readonly SemaphoreSlim _controlWriteLock = new(1, 1);
@@ -41,6 +42,12 @@ public sealed class ScrcpySessionHost : IAsyncDisposable
     {
         _adb = Guard.AgainstNull(adb, nameof(adb));
         _mailbox = Guard.AgainstNull(mailbox, nameof(mailbox));
+    }
+
+    public ScrcpySessionHost(IAdbClient adb, OrderedPacketQueue packetQueue)
+    {
+        _adb = Guard.AgainstNull(adb, nameof(adb));
+        _packetQueue = Guard.AgainstNull(packetQueue, nameof(packetQueue));
     }
 
     public StreamState State
@@ -67,6 +74,7 @@ public sealed class ScrcpySessionHost : IAsyncDisposable
         int localPort = 27183,
         int maxFps = 60,
         int bitRate = 12_000_000,
+        int maxSize = 1280,
         CancellationToken ct = default)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
@@ -109,7 +117,7 @@ public sealed class ScrcpySessionHost : IAsyncDisposable
 
             string serverCommand = string.Create(
                 CultureInfo.InvariantCulture,
-                $"CLASSPATH={RemoteServerPath} app_process / com.genymobile.scrcpy.Server 2.7 tunnel_forward=true max_fps={maxFps} video_bit_rate={bitRate} video_codec=h264 audio=false control=true send_frame_meta=true send_dummy_byte=false power_off_on_close=false");
+                $"CLASSPATH={RemoteServerPath} app_process / com.genymobile.scrcpy.Server 2.7 tunnel_forward=true max_size={maxSize} max_fps={maxFps} video_bit_rate={bitRate} video_codec=h264 video_codec_options=i-frame-interval=2 audio=false control=true send_frame_meta=true send_dummy_byte=false power_off_on_close=false");
 
             _serverTask = _adb.ShellAsync(serial, serverCommand, sessionCt);
 
@@ -298,7 +306,15 @@ public sealed class ScrcpySessionHost : IAsyncDisposable
                 await stream.ReadExactlyAsync(frameBuf.AsMemory(0, meta.PacketSize), ct).ConfigureAwait(false);
                 double readMs = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
 
-                _mailbox.PublishFrame(frameBuf.AsSpan(0, meta.PacketSize), meta, readMs);
+                ReadOnlySpan<byte> payload = frameBuf.AsSpan(0, meta.PacketSize);
+                if (_packetQueue is not null)
+                {
+                    _packetQueue.Enqueue(payload, meta, readMs);
+                }
+                else
+                {
+                    _mailbox!.PublishFrame(payload, meta, readMs);
+                }
                 if (State == StreamState.StartingSession)
                 {
                     ApplyState(new StreamEvent.FirstFrameReceived());
