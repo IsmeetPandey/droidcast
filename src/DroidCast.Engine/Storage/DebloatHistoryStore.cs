@@ -21,11 +21,22 @@ public sealed class DebloatHistoryStore
     private readonly string _filePath;
     private readonly SemaphoreSlim _gate = new(1, 1);
 
-    public DebloatHistoryStore(string filePath)
+    public DebloatHistoryStore(string? filePath = null)
     {
+        if (filePath is null)
+        {
+            _filePath = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "DroidCast",
+                "debloat_history.json");
+            return;
+        }
+
         Guard.Requires(!string.IsNullOrWhiteSpace(filePath), "Debloat history file path cannot be empty.");
         _filePath = filePath;
     }
+
+    public string FilePath => _filePath;
 
     public async Task<IReadOnlyList<DebloatHistoryEntry>> LoadAsync(CancellationToken cancellationToken = default)
     {

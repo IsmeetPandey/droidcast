@@ -21,11 +21,22 @@ public sealed class DeviceStore
     private readonly string _filePath;
     private readonly SemaphoreSlim _gate = new(1, 1);
 
-    public DeviceStore(string filePath)
+    public DeviceStore(string? filePath = null)
     {
+        if (filePath is null)
+        {
+            _filePath = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "DroidCast",
+                "devices.json");
+            return;
+        }
+
         Guard.Requires(!string.IsNullOrWhiteSpace(filePath), "Device store file path cannot be empty.");
         _filePath = filePath;
     }
+
+    public string FilePath => _filePath;
 
     public async Task<IReadOnlyList<SavedDeviceRecord>> LoadAsync(CancellationToken cancellationToken = default)
     {

@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using DroidCast.Core.Contracts;
 using DroidCast.Core.Debloat;
 using DroidCast.Core.Protocol;
 using DroidCast.Engine.Adb;
@@ -132,6 +133,25 @@ public sealed class DebloatServiceAndStoreTests : IDisposable
         Assert.Equal(["com.a.app", "com.z.app"], packages);
         Assert.Single(fakeAdb.ShellCommands);
         Assert.Equal(("OP12SERIAL", "pm list packages --user 0"), fakeAdb.ShellCommands[0]);
+    }
+
+    [Fact]
+    public void Stores_DefaultConstructorsUseLocalAppData_AndRejectExplicitWhitespace()
+    {
+        var defaultDeviceStore = new DeviceStore();
+        var defaultHistoryStore = new DebloatHistoryStore();
+
+        Assert.EndsWith(
+            Path.Combine("DroidCast", "devices.json"),
+            defaultDeviceStore.FilePath,
+            StringComparison.OrdinalIgnoreCase);
+        Assert.EndsWith(
+            Path.Combine("DroidCast", "debloat_history.json"),
+            defaultHistoryStore.FilePath,
+            StringComparison.OrdinalIgnoreCase);
+
+        Assert.Throws<ContractViolationException>(() => new DeviceStore("   "));
+        Assert.Throws<ContractViolationException>(() => new DebloatHistoryStore("   "));
     }
 
     private sealed class FakeAdbClient : IAdbClient
