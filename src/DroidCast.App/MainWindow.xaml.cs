@@ -40,6 +40,7 @@ public partial class MainWindow : Window
     private readonly ICollectionView _packagesView;
 
     private CancellationTokenSource? _appCts;
+    private CancellationTokenSource? _disconnectDebounceCts;
     private ScrcpySessionHost? _sessionHost;
     private string? _activeSessionSerial;
     private Task? _renderTask;
@@ -166,6 +167,7 @@ public partial class MainWindow : Window
         DiagnosticsPopup.IsOpen = false;
 
         _appCts?.Cancel();
+        CancelPendingDisconnectDebounce();
 
         var activeTasks = new List<Task>(3);
         if (_renderTask is not null)
@@ -425,6 +427,7 @@ public partial class MainWindow : Window
 
         TransitionResult<DeviceConnectionState>? transition = null;
         string? targetSerial = null;
+        bool scheduleDisconnectDebounce = false;
 
         lock (_lifecycleLock)
         {
@@ -432,6 +435,7 @@ public partial class MainWindow : Window
                 (_lifecycle.CurrentState is DeviceConnectionState.WirelessConnecting or DeviceConnectionState.WirelessPairing or DeviceConnectionState.WirelessConnected ||
                  string.IsNullOrEmpty(onlineUsb.Serial)))
             {
+                CancelPendingDisconnectDebounce();
                 targetSerial = onlineWireless.Serial;
                 if (!string.Equals(_activeSessionSerial, targetSerial, StringComparison.Ordinal) ||
                     _lifecycle.CurrentState != DeviceConnectionState.WirelessConnected)
@@ -441,6 +445,7 @@ public partial class MainWindow : Window
             }
             else if (!string.IsNullOrEmpty(onlineUsb.Serial))
             {
+                CancelPendingDisconnectDebounce();
                 targetSerial = onlineUsb.Serial;
                 bool keepPendingWirelessHandoff =
                     _lifecycle.CurrentState is DeviceConnectionState.WirelessConnecting or DeviceConnectionState.WirelessPairing &&
@@ -456,20 +461,22 @@ public partial class MainWindow : Window
             }
             else if (!string.IsNullOrEmpty(unauthorizedUsb.Serial))
             {
+                CancelPendingDisconnectDebounce();
                 if (_lifecycle.CurrentState != DeviceConnectionState.Unauthorized)
                 {
                     transition = _lifecycle.Apply(new DeviceEvent.UsbAttached(unauthorizedUsb.Serial, Authorized: false));
                 }
             }
-            else if (_lifecycle.CurrentState is DeviceConnectionState.UsbConnected or DeviceConnectionState.Unauthorized)
+            else if (_lifecycle.CurrentState is DeviceConnectionState.UsbConnected or DeviceConnectionState.Unauthorized or DeviceConnectionState.WirelessConnected)
             {
-                string detachedSerial = _activeSessionSerial ?? _lifecycle.ActiveSerial ?? string.Empty;
-                transition = _lifecycle.Apply(new DeviceEvent.UsbDetached(detachedSerial));
+                scheduleDisconnectDebounce = true;
             }
-            else if (_lifecycle.CurrentState == DeviceConnectionState.WirelessConnected)
-            {
-                transition = _lifecycle.Apply(new DeviceEvent.WirelessDisconnected("Device disconnected"));
-            }
+        }
+
+        if (scheduleDisconnectDebounce)
+        {
+            ScheduleDebouncedDisconnect(ct);
+            return;
         }
 
         if (transition is null)
@@ -498,6 +505,70 @@ public partial class MainWindow : Window
         {
             await StopMirroringSessionAsync().ConfigureAwait(false);
         }
+    }
+
+    private void CancelPendingDisconnectDebounce()
+    {
+        CancellationTokenSource? cts = Interlocked.Exchange(ref _disconnectDebounceCts, null);
+        if (cts is not null)
+        {
+            try { cts.Cancel(); } catch { }
+            cts.Dispose();
+        }
+    }
+
+    private void ScheduleDebouncedDisconnect(CancellationToken appCt)
+    {
+        var newCts = CancellationTokenSource.CreateLinkedTokenSource(appCt);
+        CancellationTokenSource? previous = Interlocked.Exchange(ref _disconnectDebounceCts, newCts);
+        if (previous is not null)
+        {
+            try { previous.Cancel(); } catch { }
+            previous.Dispose();
+        }
+
+        CancellationToken token = newCts.Token;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(1500), token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+
+            TransitionResult<DeviceConnectionState>? transition = null;
+            lock (_lifecycleLock)
+            {
+                if (token.IsCancellationRequested)
+                {
+                    return;
+                }
+
+                if (_lifecycle.CurrentState is DeviceConnectionState.UsbConnected or DeviceConnectionState.Unauthorized)
+                {
+                    string detachedSerial = _activeSessionSerial ?? _lifecycle.ActiveSerial ?? string.Empty;
+                    transition = _lifecycle.Apply(new DeviceEvent.UsbDetached(detachedSerial));
+                }
+                else if (_lifecycle.CurrentState == DeviceConnectionState.WirelessConnected)
+                {
+                    transition = _lifecycle.Apply(new DeviceEvent.WirelessDisconnected("Device disconnected"));
+                }
+            }
+
+            if (transition is null)
+            {
+                return;
+            }
+
+            await UpdateUiAsync(() => _viewModel.StatusText = transition.Value.StatusMessage).ConfigureAwait(false);
+            if (transition.Value.Action == DeviceAction.StopMirroring)
+            {
+                await StopMirroringSessionAsync().ConfigureAwait(false);
+            }
+        }, token);
     }
 
     private async Task StartMirroringSessionAsync(string serial, CancellationToken ct)
