@@ -137,7 +137,8 @@ public sealed unsafe class D3D11VideoPipeline : IDisposable
                 _videoDevice = _device.QueryInterface<D3D11VideoDevice>();
                 _videoContext = _context!.QueryInterface<D3D11VideoContext>();
 
-                using IDXGIDevice dxgiDevice = _device.QueryInterface<IDXGIDevice>();
+                using IDXGIDevice1 dxgiDevice = _device.QueryInterface<IDXGIDevice1>();
+                dxgiDevice.MaximumFrameLatency = 1;
                 using IDXGIAdapter adapter = dxgiDevice.GetAdapter();
                 using IDXGIFactory2 factory2 = adapter.GetParent<IDXGIFactory2>();
                 using IDXGIFactory5? factory5 = factory2.QueryInterfaceOrNull<IDXGIFactory5>();
@@ -323,6 +324,10 @@ public sealed unsafe class D3D11VideoPipeline : IDisposable
 
         _vpEnum = _videoDevice!.CreateVideoProcessorEnumerator(contentDesc);
         _videoProcessor = _videoDevice.CreateVideoProcessor(_vpEnum, 0);
+        _videoContext!.VideoProcessorSetOutputBackgroundColor(
+            _videoProcessor,
+            false,
+            new VideoColor { Rgba = new VideoColorRgba { R = 0f, G = 0f, B = 0f, A = 1f } });
 
         using D3D11Texture2D backBuffer = _swapChain!.GetBuffer<D3D11Texture2D>(0);
         var outDesc = new VideoProcessorOutputViewDescription
@@ -370,6 +375,8 @@ public sealed unsafe class D3D11VideoPipeline : IDisposable
         Guard.Requires(_codecCtx != null, "avcodec_alloc_context3 failed.");
 
         _codecCtx->hw_device_ctx = ffmpeg.av_buffer_ref(_hwDeviceCtx);
+        _codecCtx->flags |= ffmpeg.AV_CODEC_FLAG_LOW_DELAY;
+        _codecCtx->flags2 |= ffmpeg.AV_CODEC_FLAG2_FAST;
         _codecCtx->get_format = SelectD3D11FormatDelegate;
 
         int openResult = ffmpeg.avcodec_open2(_codecCtx, codec, null);

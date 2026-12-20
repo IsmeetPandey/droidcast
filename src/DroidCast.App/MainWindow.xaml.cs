@@ -144,7 +144,10 @@ public partial class MainWindow : Window
             Interval = TimeSpan.FromMilliseconds(250)
         };
         _diagTimer.Tick += (_, _) => RefreshDiagnosticsHud();
-        _diagTimer.Start();
+        if (_viewModel.IsDiagnosticsVisible)
+        {
+            _diagTimer.Start();
+        }
 
         SyncDiagnosticsPopup();
         _deviceTrackerTask = RunDeviceTrackingLoopAsync(_appCts.Token);
@@ -235,6 +238,7 @@ public partial class MainWindow : Window
 
     private void RunRenderLoop(CancellationToken ct)
     {
+        Thread.CurrentThread.Priority = ThreadPriority.AboveNormal;
         byte[] frameBuffer = new byte[ScrcpyFrameParser.MaxFrameBytes];
         bool renderErrorSurfaced = false;
 
@@ -293,6 +297,18 @@ public partial class MainWindow : Window
                           IsLoaded &&
                           WindowState != WindowState.Minimized &&
                           IsActive;
+
+        if (_diagTimer is not null)
+        {
+            if (shouldShow && !_diagTimer.IsEnabled)
+            {
+                _diagTimer.Start();
+            }
+            else if (!shouldShow && _diagTimer.IsEnabled)
+            {
+                _diagTimer.Stop();
+            }
+        }
 
         if (!shouldShow)
         {
