@@ -1,0 +1,457 @@
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using DroidCast.Core.Contracts;
+using DroidCast.Core.Diagnostics;
+using DroidCast.Core.Protocol;
+using FFmpeg.AutoGen;
+using Vortice.Direct3D;
+using Vortice.Direct3D11;
+using Vortice.DXGI;
+using static Vortice.Direct3D11.D3D11;
+using D3D11Device = Vortice.Direct3D11.ID3D11Device;
+using D3D11DeviceContext = Vortice.Direct3D11.ID3D11DeviceContext;
+using D3D11ResultCode = Vortice.DXGI.ResultCode;
+using D3D11Texture2D = Vortice.Direct3D11.ID3D11Texture2D;
+using D3D11VideoContext = Vortice.Direct3D11.ID3D11VideoContext;
+using D3D11VideoDevice = Vortice.Direct3D11.ID3D11VideoDevice;
+
+namespace DroidCast.Engine.Video;
+
+/// <summary>
+/// Hardware-accelerated FFmpeg D3D11VA H.264 decoder and DXGI FlipDiscard swapchain presenter.
+/// </summary>
+public sealed unsafe class D3D11VideoPipeline : IDisposable
+{
+    private static readonly AVCodecContext_get_format SelectD3D11FormatDelegate = SelectD3D11Format;
+
+    private D3D11Device? _device;
+    private D3D11DeviceContext? _context;
+    private D3D11VideoDevice? _videoDevice;
+    private D3D11VideoContext? _videoContext;
+    private ID3D11VideoProcessorEnumerator? _vpEnum;
+    private ID3D11VideoProcessor? _videoProcessor;
+    private IDXGISwapChain1? _swapChain;
+
+    private bool _allowTearing;
+    private int _width;
+    private int _height;
+    private int _vpInputWidth;
+    private int _vpInputHeight;
+    private long _decodeErrors;
+    private long _lastPresentTimestamp;
+    private ulong _lastPtsUs;
+    private double _smoothedRenderFps = 60.0;
+    private double _smoothedCaptureFps = 60.0;
+    private bool _disposed;
+
+    private AVBufferRef* _hwDeviceCtx;
+    private AVCodecContext* _codecCtx;
+    private AVFrame* _frame;
+    private AVPacket* _packet;
+
+    public FrameTimingSnapshot LastSnapshot { get; private set; }
+
+    /// <summary>
+    /// Resolves the directory containing FFmpeg 7.x shared DLLs (<c>avcodec-*.dll</c>).
+    /// </summary>
+    public static string ResolveFFmpegRootPath()
+    {
+        if (HasAvCodecDll(AppContext.BaseDirectory))
+        {
+            return AppContext.BaseDirectory;
+        }
+
+        string appRelativeNative = Path.Combine(AppContext.BaseDirectory, "native-deps", "ffmpeg");
+        if (HasAvCodecDll(appRelativeNative))
+        {
+            return appRelativeNative;
+        }
+
+        string cwdNative = Path.Combine(Environment.CurrentDirectory, "native-deps", "ffmpeg");
+        if (HasAvCodecDll(cwdNative))
+        {
+            return cwdNative;
+        }
+
+        DirectoryInfo? probe = new DirectoryInfo(AppContext.BaseDirectory);
+        for (int depth = 0; depth < 6 && probe is not null; depth++)
+        {
+            string candidate = Path.Combine(probe.FullName, "native-deps", "ffmpeg");
+            if (HasAvCodecDll(candidate))
+            {
+                return candidate;
+            }
+
+            probe = probe.Parent;
+        }
+
+        return Directory.Exists(appRelativeNative) ? appRelativeNative : AppContext.BaseDirectory;
+    }
+
+    /// <summary>
+    /// Initializes the D3D11 device, multithread protection, DXGI FlipDiscard swapchain, VideoProcessor, and FFmpeg D3D11VA context.
+    /// </summary>
+    public void Initialize(nint hwnd, int width, int height)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        Guard.Requires(hwnd != nint.Zero, "HWND must be non-zero.");
+
+        _width = Math.Max(1, width);
+        _height = Math.Max(1, height);
+
+        ffmpeg.RootPath = ResolveFFmpegRootPath();
+
+        try
+        {
+            D3D11CreateDevice(
+                null,
+                DriverType.Hardware,
+                DeviceCreationFlags.BgraSupport | DeviceCreationFlags.VideoSupport,
+                [FeatureLevel.Level_11_1, FeatureLevel.Level_11_0],
+                out _device,
+                out _context).CheckError();
+
+            using (ID3D11Multithread multithread = _device!.QueryInterface<ID3D11Multithread>())
+            {
+                multithread.SetMultithreadProtected(true);
+            }
+
+            _videoDevice = _device.QueryInterface<D3D11VideoDevice>();
+            _videoContext = _context!.QueryInterface<D3D11VideoContext>();
+
+            using IDXGIDevice dxgiDevice = _device.QueryInterface<IDXGIDevice>();
+            using IDXGIAdapter adapter = dxgiDevice.GetAdapter();
+            using IDXGIFactory2 factory2 = adapter.GetParent<IDXGIFactory2>();
+            using IDXGIFactory5? factory5 = factory2.QueryInterfaceOrNull<IDXGIFactory5>();
+            _allowTearing = factory5 is not null && factory5.PresentAllowTearing;
+
+            var swapChainDesc = new SwapChainDescription1
+            {
+                Width = (uint)_width,
+                Height = (uint)_height,
+                Format = Format.B8G8R8A8_UNorm,
+                BufferCount = 2,
+                BufferUsage = Usage.RenderTargetOutput,
+                SampleDescription = new SampleDescription(1, 0),
+                SwapEffect = SwapEffect.FlipDiscard,
+                Flags = _allowTearing ? SwapChainFlags.AllowTearing : SwapChainFlags.None
+            };
+
+            _swapChain = factory2.CreateSwapChainForHwnd(_device, hwnd, swapChainDesc);
+            factory2.MakeWindowAssociation(hwnd, WindowAssociationFlags.IgnoreAltEnter);
+
+            InitializeVideoProcessor(_width, _height, _width, _height);
+            InitializeFFmpegD3D11VA();
+        }
+        catch
+        {
+            DisposeNativeResources();
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Decodes an H.264 NAL packet via D3D11VA and blits/presents the decoded surface to the DXGI swapchain.
+    /// </summary>
+    public void DecodeAndPresent(
+        ReadOnlySpan<byte> nal,
+        ScrcpyPacketMeta meta,
+        double socketReadMs,
+        long mailboxOverwrites)
+    {
+        if (_disposed || _codecCtx == null || _swapChain is null || nal.IsEmpty)
+        {
+            return;
+        }
+
+        long t0 = Stopwatch.GetTimestamp();
+        int sendResult;
+        fixed (byte* ptr = nal)
+        {
+            _packet->data = ptr;
+            _packet->size = nal.Length;
+            _packet->pts = meta.IsConfigPacket ? ffmpeg.AV_NOPTS_VALUE : (long)meta.PtsUs;
+
+            sendResult = ffmpeg.avcodec_send_packet(_codecCtx, _packet);
+            _packet->data = null;
+            _packet->size = 0;
+        }
+
+        if (sendResult < 0)
+        {
+            Interlocked.Increment(ref _decodeErrors);
+            return;
+        }
+
+        while (ffmpeg.avcodec_receive_frame(_codecCtx, _frame) == 0)
+        {
+            long t1 = Stopwatch.GetTimestamp();
+            try
+            {
+                PresentD3D11Frame(_frame);
+            }
+            finally
+            {
+                ffmpeg.av_frame_unref(_frame);
+            }
+
+            long t2 = Stopwatch.GetTimestamp();
+            double decodeMs = Math.Max(0.0, Stopwatch.GetElapsedTime(t0, t1).TotalMilliseconds);
+            double presentMs = Math.Max(0.0, Stopwatch.GetElapsedTime(t1, t2).TotalMilliseconds);
+
+            UpdateFpsEstimates(t2, meta);
+
+            LastSnapshot = new FrameTimingSnapshot(
+                _smoothedCaptureFps,
+                _smoothedRenderFps,
+                Math.Max(0.0, socketReadMs),
+                decodeMs,
+                presentMs,
+                Math.Max(0, mailboxOverwrites),
+                Interlocked.Read(ref _decodeErrors));
+
+            t0 = t2;
+        }
+    }
+
+    /// <summary>
+    /// Resizes the DXGI swapchain backbuffers and reconfigures the D3D11 video processor output dimensions.
+    /// </summary>
+    public void Resize(int width, int height)
+    {
+        if (_disposed || _swapChain is null || _videoDevice is null)
+        {
+            return;
+        }
+
+        _width = Math.Max(1, width);
+        _height = Math.Max(1, height);
+
+        _swapChain.ResizeBuffers(
+            2,
+            (uint)_width,
+            (uint)_height,
+            Format.B8G8R8A8_UNorm,
+            _allowTearing ? SwapChainFlags.AllowTearing : SwapChainFlags.None);
+
+        int inputW = _vpInputWidth > 0 ? _vpInputWidth : _width;
+        int inputH = _vpInputHeight > 0 ? _vpInputHeight : _height;
+        InitializeVideoProcessor(inputW, inputH, _width, _height);
+    }
+
+    private void InitializeVideoProcessor(int inputWidth, int inputHeight, int outputWidth, int outputHeight)
+    {
+        _vpInputWidth = Math.Max(1, inputWidth);
+        _vpInputHeight = Math.Max(1, inputHeight);
+
+        var contentDesc = new VideoProcessorContentDescription
+        {
+            InputFrameFormat = VideoFrameFormat.Progressive,
+            InputWidth = (uint)_vpInputWidth,
+            InputHeight = (uint)_vpInputHeight,
+            OutputWidth = (uint)Math.Max(1, outputWidth),
+            OutputHeight = (uint)Math.Max(1, outputHeight),
+            Usage = VideoUsage.PlaybackNormal
+        };
+
+        _vpEnum?.Dispose();
+        _videoProcessor?.Dispose();
+        _vpEnum = _videoDevice!.CreateVideoProcessorEnumerator(contentDesc);
+        _videoProcessor = _videoDevice.CreateVideoProcessor(_vpEnum, 0);
+    }
+
+    private void InitializeFFmpegD3D11VA()
+    {
+        _hwDeviceCtx = ffmpeg.av_hwdevice_ctx_alloc(AVHWDeviceType.AV_HWDEVICE_TYPE_D3D11VA);
+        Guard.Requires(_hwDeviceCtx != null, "av_hwdevice_ctx_alloc failed.");
+
+        AVHWDeviceContext* hwCtx = (AVHWDeviceContext*)_hwDeviceCtx->data;
+        AVD3D11VADeviceContext* d3dCtx = (AVD3D11VADeviceContext*)hwCtx->hwctx;
+
+        Marshal.AddRef(_device!.NativePointer);
+        Marshal.AddRef(_context!.NativePointer);
+        Marshal.AddRef(_videoDevice!.NativePointer);
+        Marshal.AddRef(_videoContext!.NativePointer);
+
+        d3dCtx->device = (FFmpeg.AutoGen.ID3D11Device*)_device.NativePointer;
+        d3dCtx->device_context = (FFmpeg.AutoGen.ID3D11DeviceContext*)_context.NativePointer;
+        d3dCtx->video_device = (FFmpeg.AutoGen.ID3D11VideoDevice*)_videoDevice.NativePointer;
+        d3dCtx->video_context = (FFmpeg.AutoGen.ID3D11VideoContext*)_videoContext.NativePointer;
+
+        int hwInit = ffmpeg.av_hwdevice_ctx_init(_hwDeviceCtx);
+        Guard.Requires(hwInit >= 0, $"av_hwdevice_ctx_init failed ({hwInit}).");
+
+        AVCodec* codec = ffmpeg.avcodec_find_decoder(AVCodecID.AV_CODEC_ID_H264);
+        Guard.Requires(codec != null, "H.264 decoder not found.");
+
+        _codecCtx = ffmpeg.avcodec_alloc_context3(codec);
+        Guard.Requires(_codecCtx != null, "avcodec_alloc_context3 failed.");
+
+        _codecCtx->hw_device_ctx = ffmpeg.av_buffer_ref(_hwDeviceCtx);
+        _codecCtx->get_format = SelectD3D11FormatDelegate;
+
+        int openResult = ffmpeg.avcodec_open2(_codecCtx, codec, null);
+        Guard.Requires(openResult >= 0, $"avcodec_open2 failed ({openResult}).");
+
+        _frame = ffmpeg.av_frame_alloc();
+        Guard.Requires(_frame != null, "av_frame_alloc failed.");
+
+        _packet = ffmpeg.av_packet_alloc();
+        Guard.Requires(_packet != null, "av_packet_alloc failed.");
+    }
+
+    private static AVPixelFormat SelectD3D11Format(AVCodecContext* ctx, AVPixelFormat* pixFmts)
+    {
+        for (AVPixelFormat* p = pixFmts; *p != AVPixelFormat.AV_PIX_FMT_NONE; p++)
+        {
+            if (*p == AVPixelFormat.AV_PIX_FMT_D3D11)
+            {
+                return *p;
+            }
+        }
+
+        return AVPixelFormat.AV_PIX_FMT_NONE;
+    }
+
+    private void PresentD3D11Frame(AVFrame* frame)
+    {
+        nint texPtr = (nint)frame->data[0];
+        uint arraySlice = (uint)(nint)frame->data[1];
+        if (texPtr == nint.Zero)
+        {
+            return;
+        }
+
+        Marshal.AddRef(texPtr);
+        using var inputTex = new D3D11Texture2D(texPtr);
+        Texture2DDescription texDesc = inputTex.Description;
+        if ((int)texDesc.Width != _vpInputWidth || (int)texDesc.Height != _vpInputHeight)
+        {
+            InitializeVideoProcessor((int)texDesc.Width, (int)texDesc.Height, _width, _height);
+        }
+
+        using D3D11Texture2D backBuffer = _swapChain!.GetBuffer<D3D11Texture2D>(0);
+
+        var inDesc = new VideoProcessorInputViewDescription
+        {
+            ViewDimension = VideoProcessorInputViewDimension.Texture2D,
+            Texture2D = new Texture2DVideoProcessorInputView { ArraySlice = arraySlice }
+        };
+        var outDesc = new VideoProcessorOutputViewDescription
+        {
+            ViewDimension = VideoProcessorOutputViewDimension.Texture2D
+        };
+
+        using ID3D11VideoProcessorInputView inView = _videoDevice!.CreateVideoProcessorInputView(inputTex, _vpEnum!, inDesc);
+        using ID3D11VideoProcessorOutputView outView = _videoDevice.CreateVideoProcessorOutputView(backBuffer, _vpEnum!, outDesc);
+
+        var stream = new VideoProcessorStream
+        {
+            Enable = true,
+            InputSurface = inView
+        };
+
+        _videoContext!.VideoProcessorBlt(_videoProcessor!, outView, 0, 1, [stream]);
+
+        PresentFlags presentFlags = _allowTearing ? PresentFlags.AllowTearing : PresentFlags.None;
+        SharpGen.Runtime.Result res = _swapChain.Present(0, presentFlags);
+        if (res == D3D11ResultCode.DeviceRemoved || res == D3D11ResultCode.DeviceReset)
+        {
+            throw new InvalidOperationException("D3D11 device lost; reinitialization required.");
+        }
+    }
+
+    private void UpdateFpsEstimates(long presentTimestamp, ScrcpyPacketMeta meta)
+    {
+        if (_lastPresentTimestamp != 0)
+        {
+            double elapsedSec = Stopwatch.GetElapsedTime(_lastPresentTimestamp, presentTimestamp).TotalSeconds;
+            if (elapsedSec > 0.0001 && elapsedSec < 2.0)
+            {
+                double instantRenderFps = 1.0 / elapsedSec;
+                _smoothedRenderFps = (_smoothedRenderFps * 0.85) + (instantRenderFps * 0.15);
+            }
+        }
+        _lastPresentTimestamp = presentTimestamp;
+
+        if (!meta.IsConfigPacket && meta.PtsUs > _lastPtsUs)
+        {
+            ulong deltaUs = meta.PtsUs - _lastPtsUs;
+            if (deltaUs >= 1_000 && deltaUs <= 2_000_000)
+            {
+                double instantCaptureFps = 1_000_000.0 / deltaUs;
+                _smoothedCaptureFps = (_smoothedCaptureFps * 0.85) + (instantCaptureFps * 0.15);
+            }
+            _lastPtsUs = meta.PtsUs;
+        }
+        else if (!meta.IsConfigPacket && _lastPtsUs == 0 && meta.PtsUs > 0)
+        {
+            _lastPtsUs = meta.PtsUs;
+        }
+    }
+
+    private static bool HasAvCodecDll(string directory) =>
+        Directory.Exists(directory) &&
+        Directory.EnumerateFiles(directory, "avcodec-*.dll", SearchOption.TopDirectoryOnly).Any();
+
+    private void DisposeNativeResources()
+    {
+        if (_packet != null)
+        {
+            fixed (AVPacket** p = &_packet)
+            {
+                ffmpeg.av_packet_free(p);
+            }
+        }
+
+        if (_frame != null)
+        {
+            fixed (AVFrame** f = &_frame)
+            {
+                ffmpeg.av_frame_free(f);
+            }
+        }
+
+        if (_codecCtx != null)
+        {
+            fixed (AVCodecContext** c = &_codecCtx)
+            {
+                ffmpeg.avcodec_free_context(c);
+            }
+        }
+
+        if (_hwDeviceCtx != null)
+        {
+            fixed (AVBufferRef** h = &_hwDeviceCtx)
+            {
+                ffmpeg.av_buffer_unref(h);
+            }
+        }
+
+        _swapChain?.Dispose();
+        _swapChain = null;
+        _videoProcessor?.Dispose();
+        _videoProcessor = null;
+        _vpEnum?.Dispose();
+        _vpEnum = null;
+        _videoContext?.Dispose();
+        _videoContext = null;
+        _videoDevice?.Dispose();
+        _videoDevice = null;
+        _context?.Dispose();
+        _context = null;
+        _device?.Dispose();
+        _device = null;
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        DisposeNativeResources();
+    }
+}
