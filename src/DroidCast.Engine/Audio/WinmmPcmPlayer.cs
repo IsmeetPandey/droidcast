@@ -8,7 +8,7 @@ namespace DroidCast.Engine.Audio;
 /// </summary>
 public sealed unsafe class WinmmPcmPlayer : IDisposable
 {
-    private const int BufferCount = 8;
+    private const int BufferCount = 6;
     private const int BufferCapacityBytes = 16384;
     private const int WhdrDone = 0x00000001;
     private const int WhdrPrepared = 0x00000002;

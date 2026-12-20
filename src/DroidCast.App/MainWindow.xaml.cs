@@ -10,6 +10,7 @@ using System.Windows.Threading;
 using DroidCast.Core.Devices;
 using DroidCast.Core.Diagnostics;
 using DroidCast.Core.Protocol;
+using DroidCast.Core.Streaming;
 using DroidCast.Engine.Adb;
 using DroidCast.Engine.Debloat;
 using DroidCast.Engine.Storage;
@@ -195,7 +196,7 @@ public partial class MainWindow : Window
                     {
                         await host.DisposeAsync().ConfigureAwait(false);
                     }
-                    catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException)
+                    catch
                     {
                         // Best-effort teardown on window close.
                     }
@@ -526,27 +527,54 @@ public partial class MainWindow : Window
                 return;
             }
 
+            StreamProfile profile = await DetectStreamProfileAsync(serial, ct).ConfigureAwait(false);
             var host = new ScrcpySessionHost(_adb, _packetQueue);
-            int bitRate = serial.Contains(':', StringComparison.Ordinal) ? 3_000_000 : 4_500_000;
             try
             {
                 _packetQueue.Clear();
-                await host.StartAsync(
-                    serial,
-                    serverPath,
-                    DefaultScrcpyPort,
-                    bitRate: bitRate,
-                    maxSize: 864,
-                    enableAudio: true,
-                    videoCodec: "h265",
-                    onVideoHeaderReady: meta =>
-                    {
-                        if (_pipelineInitialized)
+                try
+                {
+                    await host.StartAsync(
+                        serial,
+                        serverPath,
+                        DefaultScrcpyPort,
+                        maxFps: profile.MaxFps,
+                        bitRate: profile.BitRate,
+                        maxSize: profile.MaxSize,
+                        enableAudio: true,
+                        videoCodec: profile.PreferredCodec,
+                        onVideoHeaderReady: meta =>
                         {
-                            _pipeline.ConfigureCodec(meta.CodecId);
-                        }
-                    },
-                    ct: ct).ConfigureAwait(false);
+                            if (_pipelineInitialized)
+                            {
+                                _pipeline.ConfigureCodec(meta.CodecId);
+                            }
+                        },
+                        ct: ct).ConfigureAwait(false);
+                }
+                catch (Exception) when (!ct.IsCancellationRequested && profile.PreferredCodec != "h264")
+                {
+                    await host.DisposeAsync().ConfigureAwait(false);
+                    host = new ScrcpySessionHost(_adb, _packetQueue);
+                    _packetQueue.Clear();
+                    await host.StartAsync(
+                        serial,
+                        serverPath,
+                        DefaultScrcpyPort,
+                        maxFps: profile.MaxFps,
+                        bitRate: profile.BitRate,
+                        maxSize: profile.MaxSize,
+                        enableAudio: true,
+                        videoCodec: "h264",
+                        onVideoHeaderReady: meta =>
+                        {
+                            if (_pipelineInitialized)
+                            {
+                                _pipeline.ConfigureCodec(meta.CodecId);
+                            }
+                        },
+                        ct: ct).ConfigureAwait(false);
+                }
                 ct.ThrowIfCancellationRequested();
                 _sessionHost = host;
                 lock (_lifecycleLock)
@@ -1211,6 +1239,29 @@ public partial class MainWindow : Window
         }
 
         return !string.IsNullOrEmpty(stdOut) ? stdOut : stdErr;
+    }
+
+    private async Task<StreamProfile> DetectStreamProfileAsync(string serial, CancellationToken ct)
+    {
+        bool isWireless = serial.Contains(':', StringComparison.Ordinal);
+        try
+        {
+            AdbCommandResult res = await _adb.ShellAsync(
+                serial,
+                "getprop ro.board.platform; getprop ro.soc.model; nproc",
+                ct).ConfigureAwait(false);
+            string[] lines = res.StdOut.Split(['\r', '\n'], StringSplitOptions.None);
+            string? board = lines.Length > 0 ? lines[0].Trim() : null;
+            string? soc = lines.Length > 1 ? lines[1].Trim() : null;
+            int cores = lines.Length > 2 && int.TryParse(lines[2].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed)
+                ? parsed
+                : 8;
+            return StreamProfileSelector.Select(board, soc, cores, isWireless);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return StreamProfileSelector.Select(null, null, 4, isWireless);
+        }
     }
 
     private static string ResolveScrcpyServerPath()

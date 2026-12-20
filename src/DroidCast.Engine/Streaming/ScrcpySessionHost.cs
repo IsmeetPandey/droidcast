@@ -99,8 +99,9 @@ public sealed class ScrcpySessionHost : IAsyncDisposable
         _serial = serial;
         _localPort = localPort;
         _forwardCreated = false;
-        _cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        CancellationToken sessionCt = _cts.Token;
+        var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        _cts = cts;
+        CancellationToken sessionCt = cts.Token;
 
         try
         {
