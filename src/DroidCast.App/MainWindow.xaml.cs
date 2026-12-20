@@ -527,11 +527,18 @@ public partial class MainWindow : Window
             }
 
             var host = new ScrcpySessionHost(_adb, _packetQueue);
-            int bitRate = serial.Contains(':', StringComparison.Ordinal) ? 8_000_000 : 16_000_000;
+            int bitRate = serial.Contains(':', StringComparison.Ordinal) ? 4_000_000 : 6_000_000;
             try
             {
                 _packetQueue.Clear();
-                await host.StartAsync(serial, serverPath, DefaultScrcpyPort, bitRate: bitRate, ct: ct).ConfigureAwait(false);
+                await host.StartAsync(
+                    serial,
+                    serverPath,
+                    DefaultScrcpyPort,
+                    bitRate: bitRate,
+                    maxSize: 960,
+                    enableAudio: true,
+                    ct: ct).ConfigureAwait(false);
                 ct.ThrowIfCancellationRequested();
                 _sessionHost = host;
                 lock (_lifecycleLock)

@@ -5,6 +5,7 @@ using DroidCast.Core.Contracts;
 using DroidCast.Core.Protocol;
 using DroidCast.Core.Streaming;
 using DroidCast.Engine.Adb;
+using DroidCast.Engine.Audio;
 
 namespace DroidCast.Engine.Streaming;
 
@@ -28,11 +29,14 @@ public sealed class ScrcpySessionHost : IAsyncDisposable
     private readonly SemaphoreSlim _cleanupLock = new(1, 1);
 
     private TcpClient? _videoSocket;
+    private TcpClient? _audioSocket;
     private TcpClient? _controlSocket;
     private NetworkStream? _controlStream;
+    private WinmmPcmPlayer? _audioPlayer;
     private CancellationTokenSource? _cts;
     private Task<AdbCommandResult>? _serverTask;
     private Task? _readerTask;
+    private Task? _audioReaderTask;
     private string _serial = string.Empty;
     private int _localPort;
     private bool _forwardCreated;
@@ -75,6 +79,7 @@ public sealed class ScrcpySessionHost : IAsyncDisposable
         int maxFps = 60,
         int bitRate = 12_000_000,
         int maxSize = 1280,
+        bool enableAudio = false,
         CancellationToken ct = default)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
@@ -115,14 +120,16 @@ public sealed class ScrcpySessionHost : IAsyncDisposable
 
             _forwardCreated = true;
 
+            string audioArgs = enableAudio ? "audio=true audio_codec=raw" : "audio=false";
             string serverCommand = string.Create(
                 CultureInfo.InvariantCulture,
-                $"CLASSPATH={RemoteServerPath} app_process / com.genymobile.scrcpy.Server 2.7 tunnel_forward=true max_size={maxSize} max_fps={maxFps} video_bit_rate={bitRate} video_codec=h264 video_codec_options=i-frame-interval=2 audio=false control=true send_frame_meta=true send_dummy_byte=false power_off_on_close=false");
+                $"CLASSPATH={RemoteServerPath} app_process / com.genymobile.scrcpy.Server 2.7 tunnel_forward=true max_size={maxSize} max_fps={maxFps} video_bit_rate={bitRate} video_codec=h264 video_codec_options=i-frame-interval=2 {audioArgs} control=true send_frame_meta=true send_dummy_byte=false power_off_on_close=false");
 
             _serverTask = _adb.ShellAsync(serial, serverCommand, sessionCt);
 
-            NetworkStream videoStream = await ConnectAndReadHeadersWithRetryAsync(localPort, sessionCt)
-                .ConfigureAwait(false);
+            (NetworkStream videoStream, NetworkStream? audioStream) =
+                await ConnectAndReadHeadersWithRetryAsync(localPort, enableAudio, sessionCt)
+                    .ConfigureAwait(false);
 
             ApplyState(new StreamEvent.ServerReady());
 
@@ -131,6 +138,15 @@ public sealed class ScrcpySessionHost : IAsyncDisposable
                 sessionCt,
                 TaskCreationOptions.LongRunning,
                 TaskScheduler.Default).Unwrap();
+
+            if (audioStream is not null)
+            {
+                _audioReaderTask = Task.Factory.StartNew(
+                    () => ReadAudioLoopAsync(audioStream, sessionCt),
+                    sessionCt,
+                    TaskCreationOptions.LongRunning,
+                    TaskScheduler.Default).Unwrap();
+            }
         }
         catch (OperationCanceledException)
         {
@@ -199,7 +215,10 @@ public sealed class ScrcpySessionHost : IAsyncDisposable
         }
     }
 
-    private async Task<NetworkStream> ConnectAndReadHeadersWithRetryAsync(int localPort, CancellationToken ct)
+    private async Task<(NetworkStream VideoStream, NetworkStream? AudioStream)> ConnectAndReadHeadersWithRetryAsync(
+        int localPort,
+        bool enableAudio,
+        CancellationToken ct)
     {
         long startTimestamp = Stopwatch.GetTimestamp();
         Exception? lastTransientError = null;
@@ -229,11 +248,18 @@ public sealed class ScrcpySessionHost : IAsyncDisposable
             }
 
             TcpClient? videoClient = null;
+            TcpClient? audioClient = null;
             TcpClient? controlClient = null;
             try
             {
                 videoClient = new TcpClient { NoDelay = true };
                 await videoClient.ConnectAsync("127.0.0.1", localPort, ct).ConfigureAwait(false);
+
+                if (enableAudio)
+                {
+                    audioClient = new TcpClient { NoDelay = true };
+                    await audioClient.ConnectAsync("127.0.0.1", localPort, ct).ConfigureAwait(false);
+                }
 
                 controlClient = new TcpClient { NoDelay = true };
                 await controlClient.ConnectAsync("127.0.0.1", localPort, ct).ConfigureAwait(false);
@@ -255,16 +281,36 @@ public sealed class ScrcpySessionHost : IAsyncDisposable
                     throw new InvalidDataException("Invalid scrcpy video stream metadata header.");
                 }
 
+                NetworkStream? audioStream = null;
+                if (audioClient is not null)
+                {
+                    audioStream = audioClient.GetStream();
+                    byte[] audioHdr = new byte[4];
+                    await audioStream.ReadExactlyAsync(audioHdr, ct).ConfigureAwait(false);
+                    if (ScrcpyFrameParser.TryParseAudioCodecHeader(audioHdr, out _))
+                    {
+                        _audioPlayer = new WinmmPcmPlayer();
+                    }
+                    else
+                    {
+                        audioClient.Dispose();
+                        audioClient = null;
+                        audioStream = null;
+                    }
+                }
+
                 VideoMeta = meta;
                 _videoSocket = videoClient;
+                _audioSocket = audioClient;
                 _controlSocket = controlClient;
                 _controlStream = controlClient.GetStream();
-                return videoStream;
+                return (videoStream, audioStream);
             }
             catch (Exception ex) when (ex is SocketException or IOException or EndOfStreamException)
             {
                 lastTransientError = ex;
                 controlClient?.Dispose();
+                audioClient?.Dispose();
                 videoClient?.Dispose();
 
                 if (Stopwatch.GetElapsedTime(startTimestamp) >= ConnectRetryTimeout)
@@ -279,6 +325,7 @@ public sealed class ScrcpySessionHost : IAsyncDisposable
             catch
             {
                 controlClient?.Dispose();
+                audioClient?.Dispose();
                 videoClient?.Dispose();
                 throw;
             }
@@ -335,6 +382,41 @@ public sealed class ScrcpySessionHost : IAsyncDisposable
         }
     }
 
+    private async Task ReadAudioLoopAsync(NetworkStream stream, CancellationToken ct)
+    {
+        byte[] hdrBuf = new byte[ScrcpyFrameParser.PacketHeaderSize];
+        byte[] pcmBuf = new byte[65536];
+
+        try
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                await stream.ReadExactlyAsync(hdrBuf, ct).ConfigureAwait(false);
+                if (ScrcpyFrameParser.TryParsePacketHeader(hdrBuf, out ScrcpyPacketMeta meta) != FrameParseStatus.Ok)
+                {
+                    break;
+                }
+
+                if (meta.PacketSize > pcmBuf.Length)
+                {
+                    pcmBuf = new byte[meta.PacketSize];
+                }
+
+                await stream.ReadExactlyAsync(pcmBuf.AsMemory(0, meta.PacketSize), ct).ConfigureAwait(false);
+                if (!meta.IsConfigPacket)
+                {
+                    _audioPlayer?.Write(pcmBuf.AsSpan(0, meta.PacketSize));
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex) when (ex is IOException or EndOfStreamException or ObjectDisposedException)
+        {
+        }
+    }
+
     private async Task CleanupSessionResourcesAsync()
     {
         await _cleanupLock.WaitAsync().ConfigureAwait(false);
@@ -347,6 +429,7 @@ public sealed class ScrcpySessionHost : IAsyncDisposable
 
                 Interlocked.Exchange(ref _controlStream, null)?.Dispose();
                 Interlocked.Exchange(ref _controlSocket, null)?.Dispose();
+                Interlocked.Exchange(ref _audioSocket, null)?.Dispose();
                 Interlocked.Exchange(ref _videoSocket, null)?.Dispose();
 
                 Task? readerTask = Interlocked.Exchange(ref _readerTask, null);
@@ -361,6 +444,21 @@ public sealed class ScrcpySessionHost : IAsyncDisposable
                         // Expected on teardown.
                     }
                 }
+
+                Task? audioTask = Interlocked.Exchange(ref _audioReaderTask, null);
+                if (audioTask is not null)
+                {
+                    try
+                    {
+                        await audioTask.ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (ex is OperationCanceledException or IOException or ObjectDisposedException)
+                    {
+                        // Expected on teardown.
+                    }
+                }
+
+                Interlocked.Exchange(ref _audioPlayer, null)?.Dispose();
 
                 Task<AdbCommandResult>? serverTask = Interlocked.Exchange(ref _serverTask, null);
                 if (serverTask is not null)

@@ -42,6 +42,10 @@ public sealed unsafe class D3D11VideoPipeline : IDisposable
     private int _height;
     private int _vpInputWidth;
     private int _vpInputHeight;
+    private int _lastSrcWidth;
+    private int _lastSrcHeight;
+    private int _lastDstWidth;
+    private int _lastDstHeight;
     private long _decodeErrors;
     private long _lastPresentTimestamp;
     private ulong _lastPtsUs;
@@ -324,6 +328,10 @@ public sealed unsafe class D3D11VideoPipeline : IDisposable
 
         _vpEnum = _videoDevice!.CreateVideoProcessorEnumerator(contentDesc);
         _videoProcessor = _videoDevice.CreateVideoProcessor(_vpEnum, 0);
+        _lastSrcWidth = 0;
+        _lastSrcHeight = 0;
+        _lastDstWidth = 0;
+        _lastDstHeight = 0;
         _videoContext!.VideoProcessorSetOutputBackgroundColor(
             _videoProcessor,
             false,
@@ -436,13 +444,22 @@ public sealed unsafe class D3D11VideoPipeline : IDisposable
 
         using ID3D11VideoProcessorInputView inView = _videoDevice!.CreateVideoProcessorInputView(inputTex, _vpEnum!, inDesc);
 
-        var sourceRect = new RawRect(0, 0, frameWidth, frameHeight);
-        var destRect = ComputeAspectFitRect(frameWidth, frameHeight, _width, _height);
-        var outputRect = new RawRect(0, 0, _width, _height);
+        if (frameWidth != _lastSrcWidth || frameHeight != _lastSrcHeight ||
+            _width != _lastDstWidth || _height != _lastDstHeight)
+        {
+            var sourceRect = new RawRect(0, 0, frameWidth, frameHeight);
+            var destRect = ComputeAspectFitRect(frameWidth, frameHeight, _width, _height);
+            var outputRect = new RawRect(0, 0, _width, _height);
 
-        _videoContext!.VideoProcessorSetStreamSourceRect(_videoProcessor!, 0, true, sourceRect);
-        _videoContext.VideoProcessorSetStreamDestRect(_videoProcessor!, 0, true, destRect);
-        _videoContext.VideoProcessorSetOutputTargetRect(_videoProcessor!, true, outputRect);
+            _videoContext!.VideoProcessorSetStreamSourceRect(_videoProcessor!, 0, true, sourceRect);
+            _videoContext.VideoProcessorSetStreamDestRect(_videoProcessor!, 0, true, destRect);
+            _videoContext.VideoProcessorSetOutputTargetRect(_videoProcessor!, true, outputRect);
+
+            _lastSrcWidth = frameWidth;
+            _lastSrcHeight = frameHeight;
+            _lastDstWidth = _width;
+            _lastDstHeight = _height;
+        }
 
         _vpStreams[0] = new VideoProcessorStream
         {
@@ -452,7 +469,7 @@ public sealed unsafe class D3D11VideoPipeline : IDisposable
 
         try
         {
-            _videoContext.VideoProcessorBlt(_videoProcessor!, _vpOutputView!, 0, 1, _vpStreams);
+            _videoContext!.VideoProcessorBlt(_videoProcessor!, _vpOutputView!, 0, 1, _vpStreams);
         }
         finally
         {

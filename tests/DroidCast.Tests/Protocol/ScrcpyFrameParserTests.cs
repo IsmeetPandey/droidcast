@@ -151,6 +151,16 @@ public sealed class ScrcpyFrameParserTests
     }
 
     [Fact]
+    public void TryParseAudioCodecHeader_AcceptsRawPcmCodec()
+    {
+        byte[] buf = [0x00, (byte)'r', (byte)'a', (byte)'w'];
+        Assert.True(ScrcpyFrameParser.TryParseAudioCodecHeader(buf, out uint codecId));
+        Assert.Equal(ScrcpyFrameParser.CodecAudioRaw, codecId);
+        Assert.False(ScrcpyFrameParser.TryParseAudioCodecHeader(new byte[4], out _));
+        Assert.False(ScrcpyFrameParser.TryParseAudioCodecHeader(new byte[3], out _));
+    }
+
+    [Fact]
     public void BuildSetDisplayPowerMessage_UsesScrcpyControlType10()
     {
         Assert.Equal(new byte[] { 10, 0 }, ScrcpyFrameParser.BuildSetDisplayPowerMessage(false));
