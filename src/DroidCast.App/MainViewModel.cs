@@ -14,6 +14,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
     private bool _isFullscreen;
     private bool _isPhoneScreenOff;
     private bool _isDiagnosticsVisible;
+    private bool _isGameFilterEnabled = true;
     private string _statusText = "Waiting for USB or wireless ADB device...";
     private string _diagnosticsText = "FPS 0.0 | Read 0.0 ms | Dec 0.0 ms | Pres 0.0 ms | Drops 0 | Bottleneck None";
     private string? _activeSerial;
@@ -64,6 +65,12 @@ public sealed class MainViewModel : INotifyPropertyChanged
         set => SetProperty(ref _isDiagnosticsVisible, value);
     }
 
+    public bool IsGameFilterEnabled
+    {
+        get => _isGameFilterEnabled;
+        set => SetProperty(ref _isGameFilterEnabled, value);
+    }
+
     public string StatusText
     {
         get => _statusText;
@@ -93,6 +100,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
     public void TogglePhoneScreenOff() => IsPhoneScreenOff = !IsPhoneScreenOff;
 
     public void ToggleDiagnostics() => IsDiagnosticsVisible = !IsDiagnosticsVisible;
+
+    public void ToggleGameFilter() => IsGameFilterEnabled = !IsGameFilterEnabled;
 
     private bool SetProperty<T>(ref T field, T value, [CallerMemberName] string? propertyName = null)
     {

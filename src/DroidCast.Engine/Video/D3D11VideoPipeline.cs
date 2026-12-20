@@ -51,6 +51,7 @@ public sealed unsafe class D3D11VideoPipeline : IDisposable
     private ulong _lastPtsUs;
     private double _smoothedRenderFps = 60.0;
     private double _smoothedCaptureFps = 60.0;
+    private bool _gameFilterEnabled = true;
     private FrameTimingSnapshot _lastSnapshot;
     private bool _disposed;
 
@@ -336,6 +337,7 @@ public sealed unsafe class D3D11VideoPipeline : IDisposable
             _videoProcessor,
             false,
             new VideoColor { Rgba = new VideoColorRgba { R = 0f, G = 0f, B = 0f, A = 1f } });
+        ApplyGameGraphicsFilterUnlocked();
 
         using D3D11Texture2D backBuffer = _swapChain!.GetBuffer<D3D11Texture2D>(0);
         var outDesc = new VideoProcessorOutputViewDescription
@@ -343,6 +345,61 @@ public sealed unsafe class D3D11VideoPipeline : IDisposable
             ViewDimension = VideoProcessorOutputViewDimension.Texture2D
         };
         _vpOutputView = _videoDevice.CreateVideoProcessorOutputView(backBuffer, _vpEnum, outDesc);
+    }
+
+    public void SetGameFilterEnabled(bool enabled)
+    {
+        lock (_sync)
+        {
+            _gameFilterEnabled = enabled;
+            if (!_disposed && _vpEnum is not null && _videoProcessor is not null && _videoContext is not null)
+            {
+                ApplyGameGraphicsFilterUnlocked();
+            }
+        }
+    }
+
+    private void ApplyGameGraphicsFilterUnlocked()
+    {
+        if (_vpEnum is null || _videoProcessor is null || _videoContext is null)
+        {
+            return;
+        }
+
+        VideoProcessorFilterCaps caps = _vpEnum.VideoProcessorCaps.FilterCaps;
+        ApplyFilterBoost(caps, VideoProcessorFilterCaps.Saturation, VideoProcessorFilter.Saturation, 0.22);
+        ApplyFilterBoost(caps, VideoProcessorFilterCaps.Contrast, VideoProcessorFilter.Contrast, 0.10);
+        ApplyFilterBoost(caps, VideoProcessorFilterCaps.EdgeEnhancement, VideoProcessorFilter.EdgeEnhancement, 0.15);
+    }
+
+    private void ApplyFilterBoost(
+        VideoProcessorFilterCaps caps,
+        VideoProcessorFilterCaps requiredCap,
+        VideoProcessorFilter filter,
+        double boostFraction)
+    {
+        if ((caps & requiredCap) == 0)
+        {
+            return;
+        }
+
+        try
+        {
+            if (!_gameFilterEnabled)
+            {
+                _videoContext!.VideoProcessorSetStreamFilter(_videoProcessor!, 0, filter, false, 0);
+                return;
+            }
+
+            _vpEnum!.GetVideoProcessorFilterRange(filter, out VideoProcessorFilterRange range);
+            int span = Math.Max(0, range.Maximum - range.Default);
+            int level = Math.Clamp(range.Default + (int)Math.Round(span * boostFraction), range.Minimum, range.Maximum);
+            _videoContext!.VideoProcessorSetStreamFilter(_videoProcessor!, 0, filter, true, level);
+        }
+        catch
+        {
+            // Ignore driver-specific filter rejection to keep video pipeline running.
+        }
     }
 
     private void ReleaseVideoProcessorResources()

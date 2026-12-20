@@ -527,7 +527,7 @@ public partial class MainWindow : Window
             }
 
             var host = new ScrcpySessionHost(_adb, _packetQueue);
-            int bitRate = serial.Contains(':', StringComparison.Ordinal) ? 4_000_000 : 6_000_000;
+            int bitRate = serial.Contains(':', StringComparison.Ordinal) ? 3_500_000 : 5_000_000;
             try
             {
                 _packetQueue.Clear();
@@ -536,7 +536,7 @@ public partial class MainWindow : Window
                     serverPath,
                     DefaultScrcpyPort,
                     bitRate: bitRate,
-                    maxSize: 960,
+                    maxSize: 768,
                     enableAudio: true,
                     ct: ct).ConfigureAwait(false);
                 ct.ThrowIfCancellationRequested();
@@ -672,6 +672,17 @@ public partial class MainWindow : Window
         {
             e.Handled = true;
             await TogglePhoneScreenPowerAsync().ConfigureAwait(true);
+            return;
+        }
+
+        if (modifiers == ModifierKeys.Control && key == Key.G)
+        {
+            e.Handled = true;
+            _viewModel.ToggleGameFilter();
+            _pipeline.SetGameFilterEnabled(_viewModel.IsGameFilterEnabled);
+            _viewModel.StatusText = _viewModel.IsGameFilterEnabled
+                ? "Game graphics filter: ON (Vibrant)"
+                : "Game graphics filter: OFF (Neutral)";
         }
     }
 

@@ -77,8 +77,8 @@ public sealed class ScrcpySessionHost : IAsyncDisposable
         string localServerJarPath,
         int localPort = 27183,
         int maxFps = 60,
-        int bitRate = 12_000_000,
-        int maxSize = 1280,
+        int bitRate = 5_000_000,
+        int maxSize = 768,
         bool enableAudio = false,
         CancellationToken ct = default)
     {
@@ -123,7 +123,7 @@ public sealed class ScrcpySessionHost : IAsyncDisposable
             string audioArgs = enableAudio ? "audio=true audio_codec=raw" : "audio=false";
             string serverCommand = string.Create(
                 CultureInfo.InvariantCulture,
-                $"CLASSPATH={RemoteServerPath} app_process / com.genymobile.scrcpy.Server 2.7 tunnel_forward=true max_size={maxSize} max_fps={maxFps} video_bit_rate={bitRate} video_codec=h264 video_codec_options=i-frame-interval=2 {audioArgs} control=true send_frame_meta=true send_dummy_byte=false power_off_on_close=false");
+                $"CLASSPATH={RemoteServerPath} app_process / com.genymobile.scrcpy.Server 2.7 tunnel_forward=true max_size={maxSize} max_fps={maxFps} video_bit_rate={bitRate} video_codec=h264 video_codec_options=i-frame-interval=2,repeat-previous-frame-after:long=22000 {audioArgs} control=true send_frame_meta=true send_dummy_byte=false power_off_on_close=false");
 
             _serverTask = _adb.ShellAsync(serial, serverCommand, sessionCt);
 
