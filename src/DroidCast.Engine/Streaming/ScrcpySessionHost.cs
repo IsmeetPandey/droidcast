@@ -33,6 +33,8 @@ public sealed class ScrcpySessionHost : IAsyncDisposable
     private TcpClient? _controlSocket;
     private NetworkStream? _controlStream;
     private WinmmPcmPlayer? _audioPlayer;
+    private OpusAudioDecoder? _opusDecoder;
+    private uint _audioCodecId;
     private CancellationTokenSource? _cts;
     private Task<AdbCommandResult>? _serverTask;
     private Task? _readerTask;
@@ -77,9 +79,11 @@ public sealed class ScrcpySessionHost : IAsyncDisposable
         string localServerJarPath,
         int localPort = 27183,
         int maxFps = 60,
-        int bitRate = 5_000_000,
-        int maxSize = 768,
+        int bitRate = 4_500_000,
+        int maxSize = 864,
         bool enableAudio = false,
+        string videoCodec = "h265",
+        Action<ScrcpyVideoStreamHeader>? onVideoHeaderReady = null,
         CancellationToken ct = default)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
@@ -120,10 +124,10 @@ public sealed class ScrcpySessionHost : IAsyncDisposable
 
             _forwardCreated = true;
 
-            string audioArgs = enableAudio ? "audio=true audio_codec=raw" : "audio=false";
+            string audioArgs = enableAudio ? "audio=true audio_codec=opus" : "audio=false";
             string serverCommand = string.Create(
                 CultureInfo.InvariantCulture,
-                $"CLASSPATH={RemoteServerPath} app_process / com.genymobile.scrcpy.Server 2.7 tunnel_forward=true max_size={maxSize} max_fps={maxFps} video_bit_rate={bitRate} video_codec=h264 video_codec_options=i-frame-interval=2,repeat-previous-frame-after:long=22000 {audioArgs} control=true send_frame_meta=true send_dummy_byte=false power_off_on_close=false");
+                $"CLASSPATH={RemoteServerPath} app_process / com.genymobile.scrcpy.Server 2.7 tunnel_forward=true max_size={maxSize} max_fps={maxFps} video_bit_rate={bitRate} video_codec={videoCodec} video_codec_options=i-frame-interval=2,repeat-previous-frame-after:long=22000 {audioArgs} control=true send_frame_meta=true send_dummy_byte=false power_off_on_close=false");
 
             _serverTask = _adb.ShellAsync(serial, serverCommand, sessionCt);
 
@@ -131,6 +135,7 @@ public sealed class ScrcpySessionHost : IAsyncDisposable
                 await ConnectAndReadHeadersWithRetryAsync(localPort, enableAudio, sessionCt)
                     .ConfigureAwait(false);
 
+            onVideoHeaderReady?.Invoke(VideoMeta);
             ApplyState(new StreamEvent.ServerReady());
 
             _readerTask = Task.Factory.StartNew(
@@ -287,8 +292,10 @@ public sealed class ScrcpySessionHost : IAsyncDisposable
                     audioStream = audioClient.GetStream();
                     byte[] audioHdr = new byte[4];
                     await audioStream.ReadExactlyAsync(audioHdr, ct).ConfigureAwait(false);
-                    if (ScrcpyFrameParser.TryParseAudioCodecHeader(audioHdr, out _))
+                    if (ScrcpyFrameParser.TryParseAudioCodecHeader(audioHdr, out uint audioCodecId))
                     {
+                        _audioCodecId = audioCodecId;
+                        _opusDecoder = audioCodecId == ScrcpyFrameParser.CodecAudioOpus ? new OpusAudioDecoder() : null;
                         _audioPlayer = new WinmmPcmPlayer();
                     }
                     else
@@ -405,7 +412,19 @@ public sealed class ScrcpySessionHost : IAsyncDisposable
                 await stream.ReadExactlyAsync(pcmBuf.AsMemory(0, meta.PacketSize), ct).ConfigureAwait(false);
                 if (!meta.IsConfigPacket)
                 {
-                    _audioPlayer?.Write(pcmBuf.AsSpan(0, meta.PacketSize));
+                    ReadOnlySpan<byte> payload = pcmBuf.AsSpan(0, meta.PacketSize);
+                    if (_audioCodecId == ScrcpyFrameParser.CodecAudioOpus && _opusDecoder is not null)
+                    {
+                        ReadOnlySpan<byte> decoded = _opusDecoder.DecodeToPcm16(payload, meta.IsConfigPacket);
+                        if (!decoded.IsEmpty)
+                        {
+                            _audioPlayer?.Write(decoded);
+                        }
+                    }
+                    else
+                    {
+                        _audioPlayer?.Write(payload);
+                    }
                 }
             }
         }
@@ -459,6 +478,7 @@ public sealed class ScrcpySessionHost : IAsyncDisposable
                 }
 
                 Interlocked.Exchange(ref _audioPlayer, null)?.Dispose();
+                Interlocked.Exchange(ref _opusDecoder, null)?.Dispose();
 
                 Task<AdbCommandResult>? serverTask = Interlocked.Exchange(ref _serverTask, null);
                 if (serverTask is not null)

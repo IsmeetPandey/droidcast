@@ -35,6 +35,7 @@ public static class ScrcpyFrameParser
     public const uint CodecH264 = 0x68323634;
     public const uint CodecH265 = 0x68323635;
     public const uint CodecAudioRaw = 0x00726177;
+    public const uint CodecAudioOpus = 0x6F707573;
 
     private const int MaxVideoDimension = 8192;
     private const ulong ConfigPacketFlag = 1UL << 63;
@@ -127,7 +128,7 @@ public static class ScrcpyFrameParser
         }
 
         codecId = BinaryPrimitives.ReadUInt32BigEndian(buffer4[..4]);
-        return codecId == CodecAudioRaw;
+        return codecId == CodecAudioRaw || codecId == CodecAudioOpus;
     }
 
     /// <summary>

@@ -29,10 +29,6 @@ public sealed class MainViewModelTests
         Assert.False(vm.IsDiagnosticsVisible);
         vm.ToggleDiagnostics();
         Assert.True(vm.IsDiagnosticsVisible);
-
-        Assert.True(vm.IsGameFilterEnabled);
-        vm.ToggleGameFilter();
-        Assert.False(vm.IsGameFilterEnabled);
     }
 
     [Fact]

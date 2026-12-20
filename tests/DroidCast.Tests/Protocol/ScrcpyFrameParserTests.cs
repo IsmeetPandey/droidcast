@@ -151,11 +151,14 @@ public sealed class ScrcpyFrameParserTests
     }
 
     [Fact]
-    public void TryParseAudioCodecHeader_AcceptsRawPcmCodec()
+    public void TryParseAudioCodecHeader_AcceptsRawAndOpusCodecs()
     {
-        byte[] buf = [0x00, (byte)'r', (byte)'a', (byte)'w'];
-        Assert.True(ScrcpyFrameParser.TryParseAudioCodecHeader(buf, out uint codecId));
-        Assert.Equal(ScrcpyFrameParser.CodecAudioRaw, codecId);
+        byte[] raw = [0x00, (byte)'r', (byte)'a', (byte)'w'];
+        byte[] opus = [(byte)'o', (byte)'p', (byte)'u', (byte)'s'];
+        Assert.True(ScrcpyFrameParser.TryParseAudioCodecHeader(raw, out uint rawId));
+        Assert.Equal(ScrcpyFrameParser.CodecAudioRaw, rawId);
+        Assert.True(ScrcpyFrameParser.TryParseAudioCodecHeader(opus, out uint opusId));
+        Assert.Equal(ScrcpyFrameParser.CodecAudioOpus, opusId);
         Assert.False(ScrcpyFrameParser.TryParseAudioCodecHeader(new byte[4], out _));
         Assert.False(ScrcpyFrameParser.TryParseAudioCodecHeader(new byte[3], out _));
     }
