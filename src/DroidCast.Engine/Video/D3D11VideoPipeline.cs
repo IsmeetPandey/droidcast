@@ -191,54 +191,77 @@ public sealed unsafe class D3D11VideoPipeline : IDisposable
             }
 
             long t0 = Stopwatch.GetTimestamp();
-            int sendResult;
-            fixed (byte* ptr = nal)
-            {
-                _packet->data = ptr;
-                _packet->size = nal.Length;
-                _packet->pts = meta.IsConfigPacket ? ffmpeg.AV_NOPTS_VALUE : (long)meta.PtsUs;
+            int sendResult = SendPacket(nal, meta);
 
-                sendResult = ffmpeg.avcodec_send_packet(_codecCtx, _packet);
-                _packet->data = null;
-                _packet->size = 0;
+            if (sendResult == ffmpeg.AVERROR(ffmpeg.EAGAIN))
+            {
+                t0 = DrainDecodedFrames(t0, meta, socketReadMs, mailboxOverwrites);
+                sendResult = SendPacket(nal, meta);
             }
 
-            if (sendResult < 0 && sendResult != ffmpeg.AVERROR(ffmpeg.EAGAIN))
+            if (sendResult < 0)
             {
                 Interlocked.Increment(ref _decodeErrors);
                 return;
             }
 
-            while (ffmpeg.avcodec_receive_frame(_codecCtx, _frame) == 0)
-            {
-                long t1 = Stopwatch.GetTimestamp();
-                try
-                {
-                    PresentD3D11Frame(_frame);
-                }
-                finally
-                {
-                    ffmpeg.av_frame_unref(_frame);
-                }
-
-                long t2 = Stopwatch.GetTimestamp();
-                double decodeMs = Math.Max(0.0, Stopwatch.GetElapsedTime(t0, t1).TotalMilliseconds);
-                double presentMs = Math.Max(0.0, Stopwatch.GetElapsedTime(t1, t2).TotalMilliseconds);
-
-                UpdateFpsEstimates(t2, meta);
-
-                _lastSnapshot = new FrameTimingSnapshot(
-                    _smoothedCaptureFps,
-                    _smoothedRenderFps,
-                    Math.Max(0.0, socketReadMs),
-                    decodeMs,
-                    presentMs,
-                    Math.Max(0, mailboxOverwrites),
-                    Interlocked.Read(ref _decodeErrors));
-
-                t0 = t2;
-            }
+            DrainDecodedFrames(t0, meta, socketReadMs, mailboxOverwrites);
         }
+    }
+
+    private int SendPacket(ReadOnlySpan<byte> nal, ScrcpyPacketMeta meta)
+    {
+        fixed (byte* ptr = nal)
+        {
+            _packet->data = ptr;
+            _packet->size = nal.Length;
+            _packet->pts = meta.IsConfigPacket ? ffmpeg.AV_NOPTS_VALUE : (long)meta.PtsUs;
+
+            int result = ffmpeg.avcodec_send_packet(_codecCtx, _packet);
+            _packet->data = null;
+            _packet->size = 0;
+            return result;
+        }
+    }
+
+    private long DrainDecodedFrames(
+        long startTimestamp,
+        ScrcpyPacketMeta meta,
+        double socketReadMs,
+        long mailboxOverwrites)
+    {
+        long t0 = startTimestamp;
+        while (ffmpeg.avcodec_receive_frame(_codecCtx, _frame) == 0)
+        {
+            long t1 = Stopwatch.GetTimestamp();
+            try
+            {
+                PresentD3D11Frame(_frame);
+            }
+            finally
+            {
+                ffmpeg.av_frame_unref(_frame);
+            }
+
+            long t2 = Stopwatch.GetTimestamp();
+            double decodeMs = Math.Max(0.0, Stopwatch.GetElapsedTime(t0, t1).TotalMilliseconds);
+            double presentMs = Math.Max(0.0, Stopwatch.GetElapsedTime(t1, t2).TotalMilliseconds);
+
+            UpdateFpsEstimates(t2, meta);
+
+            _lastSnapshot = new FrameTimingSnapshot(
+                _smoothedCaptureFps,
+                _smoothedRenderFps,
+                Math.Max(0.0, socketReadMs),
+                decodeMs,
+                presentMs,
+                Math.Max(0, mailboxOverwrites),
+                Interlocked.Read(ref _decodeErrors));
+
+            t0 = t2;
+        }
+
+        return t0;
     }
 
     /// <summary>

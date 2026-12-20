@@ -24,6 +24,7 @@ public sealed class ScrcpySessionHost : IAsyncDisposable
     private readonly StreamSessionStateMachine _stateMachine = new();
     private readonly object _stateLock = new();
     private readonly SemaphoreSlim _controlWriteLock = new(1, 1);
+    private readonly SemaphoreSlim _cleanupLock = new(1, 1);
 
     private TcpClient? _videoSocket;
     private TcpClient? _controlSocket;
@@ -320,63 +321,68 @@ public sealed class ScrcpySessionHost : IAsyncDisposable
 
     private async Task CleanupSessionResourcesAsync()
     {
+        await _cleanupLock.WaitAsync().ConfigureAwait(false);
         try
         {
-            _cts?.Cancel();
-
-            _controlStream?.Dispose();
-            _controlStream = null;
-            _controlSocket?.Dispose();
-            _controlSocket = null;
-            _videoSocket?.Dispose();
-            _videoSocket = null;
-
-            if (_readerTask is not null)
+            CancellationTokenSource? cts = Interlocked.Exchange(ref _cts, null);
+            try
             {
-                try
+                cts?.Cancel();
+
+                Interlocked.Exchange(ref _controlStream, null)?.Dispose();
+                Interlocked.Exchange(ref _controlSocket, null)?.Dispose();
+                Interlocked.Exchange(ref _videoSocket, null)?.Dispose();
+
+                Task? readerTask = Interlocked.Exchange(ref _readerTask, null);
+                if (readerTask is not null)
                 {
-                    await _readerTask.ConfigureAwait(false);
+                    try
+                    {
+                        await readerTask.ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (ex is OperationCanceledException or IOException or ObjectDisposedException)
+                    {
+                        // Expected on teardown.
+                    }
                 }
-                catch (Exception ex) when (ex is OperationCanceledException or IOException or ObjectDisposedException)
+
+                Task<AdbCommandResult>? serverTask = Interlocked.Exchange(ref _serverTask, null);
+                if (serverTask is not null)
                 {
-                    // Expected on teardown.
+                    try
+                    {
+                        await serverTask.ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (ex is OperationCanceledException or IOException or InvalidOperationException)
+                    {
+                        // Expected when adb shell process is terminated on teardown.
+                    }
                 }
-                _readerTask = null;
+
+                if (_forwardCreated && !string.IsNullOrEmpty(_serial))
+                {
+                    _forwardCreated = false;
+                    try
+                    {
+                        using var removeCts = new CancellationTokenSource(ForwardRemoveTimeout);
+                        await _adb.RunAsync(
+                            ["-s", _serial, "forward", "--remove", $"tcp:{_localPort.ToString(CultureInfo.InvariantCulture)}"],
+                            removeCts.Token).ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (ex is OperationCanceledException or IOException or InvalidOperationException)
+                    {
+                        // Best-effort forward cleanup on teardown.
+                    }
+                }
             }
-
-            if (_serverTask is not null)
+            finally
             {
-                try
-                {
-                    await _serverTask.ConfigureAwait(false);
-                }
-                catch (Exception ex) when (ex is OperationCanceledException or IOException or InvalidOperationException)
-                {
-                    // Expected when adb shell process is terminated on teardown.
-                }
-                _serverTask = null;
-            }
-
-            if (_forwardCreated && !string.IsNullOrEmpty(_serial))
-            {
-                _forwardCreated = false;
-                try
-                {
-                    using var removeCts = new CancellationTokenSource(ForwardRemoveTimeout);
-                    await _adb.RunAsync(
-                        ["-s", _serial, "forward", "--remove", $"tcp:{_localPort.ToString(CultureInfo.InvariantCulture)}"],
-                        removeCts.Token).ConfigureAwait(false);
-                }
-                catch (Exception ex) when (ex is OperationCanceledException or IOException or InvalidOperationException)
-                {
-                    // Best-effort forward cleanup on teardown.
-                }
+                cts?.Dispose();
             }
         }
         finally
         {
-            _cts?.Dispose();
-            _cts = null;
+            _cleanupLock.Release();
         }
     }
 
