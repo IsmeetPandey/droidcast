@@ -15,6 +15,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <ProjectReference Include="..\..\src\DroidCast.App\DroidCast.App.csproj" />
     <ProjectReference Include="..\..\src\DroidCast.Core\DroidCast.Core.csproj" />
     <ProjectReference Include="..\..\src\DroidCast.Engine\DroidCast.Engine.csproj" />
   </ItemGroup>
