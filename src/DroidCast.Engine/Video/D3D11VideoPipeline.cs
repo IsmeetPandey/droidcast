@@ -383,6 +383,8 @@ public sealed unsafe class D3D11VideoPipeline : IDisposable
         Guard.Requires(_codecCtx != null, "avcodec_alloc_context3 failed.");
 
         _codecCtx->hw_device_ctx = ffmpeg.av_buffer_ref(_hwDeviceCtx);
+        _codecCtx->thread_count = 1;
+        _codecCtx->thread_type = ffmpeg.FF_THREAD_SLICE;
         _codecCtx->flags |= ffmpeg.AV_CODEC_FLAG_LOW_DELAY;
         _codecCtx->flags2 |= ffmpeg.AV_CODEC_FLAG2_FAST;
         _codecCtx->get_format = SelectD3D11FormatDelegate;
