@@ -1,3 +1,5 @@
+using DroidCast.Core.Contracts;
+
 namespace DroidCast.Core.Diagnostics;
 
 public enum BottleneckStage
@@ -30,8 +32,21 @@ public static class LatencyBudgetAnalyzer
     /// </summary>
     public static BottleneckStage ClassifyBottleneck(in FrameTimingSnapshot snapshot)
     {
+        Guard.Requires(double.IsFinite(snapshot.CaptureFps) && snapshot.CaptureFps >= 0, "CaptureFps must be finite and non-negative.");
+        Guard.Requires(double.IsFinite(snapshot.RenderFps) && snapshot.RenderFps >= 0, "RenderFps must be finite and non-negative.");
+        Guard.Requires(double.IsFinite(snapshot.SocketReadMs) && snapshot.SocketReadMs >= 0, "SocketReadMs must be finite and non-negative.");
+        Guard.Requires(double.IsFinite(snapshot.DecodeMs) && snapshot.DecodeMs >= 0, "DecodeMs must be finite and non-negative.");
+        Guard.Requires(double.IsFinite(snapshot.PresentMs) && snapshot.PresentMs >= 0, "PresentMs must be finite and non-negative.");
+        Guard.Requires(snapshot.MailboxDrops >= 0, "MailboxDrops must be non-negative.");
+        Guard.Requires(snapshot.DecodeErrors >= 0, "DecodeErrors must be non-negative.");
+
+        if (snapshot.DecodeErrors > 0)
+        {
+            return BottleneckStage.WindowsD3D11Decode;
+        }
+
         double totalHostMs = snapshot.SocketReadMs + snapshot.DecodeMs + snapshot.PresentMs;
-        if (snapshot.CaptureFps > 0 && snapshot.CaptureFps < 50.0 && totalHostMs < FrameBudgetMs)
+        if (snapshot.CaptureFps > 0 && snapshot.CaptureFps < 50.0 && totalHostMs <= FrameBudgetMs && snapshot.MailboxDrops == 0)
         {
             return BottleneckStage.PhoneEncoder;
         }

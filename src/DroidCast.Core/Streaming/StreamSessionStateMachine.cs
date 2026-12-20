@@ -51,12 +51,18 @@ public sealed class StreamSessionStateMachine
     {
         Guard.AgainstNull(ev, nameof(ev));
 
+        if (ev is StreamEvent.StartRequested start)
+        {
+            Guard.InRange(start.MaxFps, 1, 240, nameof(ev));
+            Guard.Requires(start.BitRate > 0, "BitRate must be greater than zero.");
+        }
+
         StreamTransitionResult result = ev switch
         {
             StreamEvent.StopRequested =>
                 new(StreamState.Idle, StreamAction.Teardown, "Stream stopped"),
 
-            StreamEvent.FatalError { Reason: var r } =>
+            StreamEvent.FatalError { Reason: var r } when CurrentState != StreamState.Idle =>
                 new(StreamState.Faulted, StreamAction.Teardown, $"Stream fault: {r}"),
 
             StreamEvent.StartRequested when CurrentState is StreamState.Idle or StreamState.Faulted or StreamState.Reconnecting =>
@@ -68,7 +74,7 @@ public sealed class StreamSessionStateMachine
             StreamEvent.FirstFrameReceived when CurrentState == StreamState.StartingSession =>
                 new(StreamState.Live, StreamAction.None, "Live 60 FPS"),
 
-            StreamEvent.SocketDisconnected { Reason: var r } when CurrentState is StreamState.Live or StreamState.StartingSession =>
+            StreamEvent.SocketDisconnected { Reason: var r } when CurrentState is StreamState.Live or StreamState.StartingSession or StreamState.PushingServer =>
                 new(StreamState.Reconnecting, StreamAction.ScheduleReconnect, $"Reconnecting ({r})..."),
 
             StreamEvent.RetryRequested when CurrentState == StreamState.Reconnecting =>
