@@ -69,6 +69,7 @@ public sealed class ScrcpySessionHost : IAsyncDisposable
 
     public ScrcpyVideoStreamHeader VideoMeta { get; private set; }
     public string DeviceName { get; private set; } = string.Empty;
+    public event Action<string>? SessionEnded;
 
     /// <summary>
     /// Pushes <c>scrcpy-server</c> if needed, forwards TCP port <paramref name="localPort"/>, starts the server,
@@ -128,7 +129,7 @@ public sealed class ScrcpySessionHost : IAsyncDisposable
             string audioArgs = enableAudio ? "audio=true audio_codec=opus" : "audio=false";
             string serverCommand = string.Create(
                 CultureInfo.InvariantCulture,
-                $"CLASSPATH={RemoteServerPath} app_process / com.genymobile.scrcpy.Server 2.7 tunnel_forward=true max_size={maxSize} max_fps={maxFps} video_bit_rate={bitRate} video_codec={videoCodec} video_codec_options=i-frame-interval=2,repeat-previous-frame-after:long=22000 {audioArgs} control=true send_frame_meta=true send_dummy_byte=false power_off_on_close=false");
+                $"CLASSPATH={RemoteServerPath} app_process / com.genymobile.scrcpy.Server 2.7 tunnel_forward=true max_size={maxSize} max_fps={maxFps} video_bit_rate={bitRate} video_codec={videoCodec} video_codec_options=i-frame-interval=2,repeat-previous-frame-after:long=22000 {audioArgs} control=true stay_awake=true send_frame_meta=true send_dummy_byte=false power_off_on_close=false");
 
             _serverTask = _adb.ShellAsync(serial, serverCommand, sessionCt);
 
@@ -259,15 +260,18 @@ public sealed class ScrcpySessionHost : IAsyncDisposable
             try
             {
                 videoClient = new TcpClient { NoDelay = true };
+                videoClient.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
                 await videoClient.ConnectAsync("127.0.0.1", localPort, ct).ConfigureAwait(false);
 
                 if (enableAudio)
                 {
                     audioClient = new TcpClient { NoDelay = true };
+                    audioClient.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
                     await audioClient.ConnectAsync("127.0.0.1", localPort, ct).ConfigureAwait(false);
                 }
 
                 controlClient = new TcpClient { NoDelay = true };
+                controlClient.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
                 await controlClient.ConnectAsync("127.0.0.1", localPort, ct).ConfigureAwait(false);
 
                 NetworkStream videoStream = videoClient.GetStream();
@@ -355,6 +359,7 @@ public sealed class ScrcpySessionHost : IAsyncDisposable
                 if (ScrcpyFrameParser.TryParsePacketHeader(hdrBuf, out ScrcpyPacketMeta meta) != FrameParseStatus.Ok)
                 {
                     ApplyState(new StreamEvent.FatalError("Invalid packet header"));
+                    SessionEnded?.Invoke("Invalid packet header");
                     break;
                 }
 
@@ -383,10 +388,18 @@ public sealed class ScrcpySessionHost : IAsyncDisposable
         catch (Exception ex) when (ex is IOException or EndOfStreamException or ObjectDisposedException)
         {
             ApplyState(new StreamEvent.SocketDisconnected(ex.Message));
+            if (!ct.IsCancellationRequested && Volatile.Read(ref _disposed) == 0)
+            {
+                SessionEnded?.Invoke(ex.Message);
+            }
         }
         catch (Exception ex)
         {
             ApplyState(new StreamEvent.FatalError(ex.Message));
+            if (!ct.IsCancellationRequested && Volatile.Read(ref _disposed) == 0)
+            {
+                SessionEnded?.Invoke(ex.Message);
+            }
         }
     }
 

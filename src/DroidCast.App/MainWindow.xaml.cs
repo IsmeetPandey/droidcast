@@ -532,7 +532,7 @@ public partial class MainWindow : Window
         {
             try
             {
-                await Task.Delay(TimeSpan.FromMilliseconds(1500), token).ConfigureAwait(false);
+                await Task.Delay(TimeSpan.FromMilliseconds(3500), token).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -647,6 +647,7 @@ public partial class MainWindow : Window
                         ct: ct).ConfigureAwait(false);
                 }
                 ct.ThrowIfCancellationRequested();
+                host.SessionEnded += reason => _ = HandleSessionEndedAsync(serial, reason);
                 _sessionHost = host;
                 lock (_lifecycleLock)
                 {
@@ -1310,6 +1311,53 @@ public partial class MainWindow : Window
         }
 
         return !string.IsNullOrEmpty(stdOut) ? stdOut : stdErr;
+    }
+
+    private async Task HandleSessionEndedAsync(string serial, string reason)
+    {
+        CancellationToken ct = _appCts?.Token ?? CancellationToken.None;
+        if (ct.IsCancellationRequested || Volatile.Read(ref _closed) != 0)
+        {
+            return;
+        }
+
+        string? currentSerial;
+        lock (_lifecycleLock)
+        {
+            currentSerial = _activeSessionSerial;
+        }
+
+        if (!string.Equals(currentSerial, serial, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        await UpdateUiAsync(() => _viewModel.StatusText = $"Stream interrupted ({reason}); reconnecting...").ConfigureAwait(false);
+        try
+        {
+            await Task.Delay(TimeSpan.FromMilliseconds(800), ct).ConfigureAwait(false);
+            await _sessionGate.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                await StopMirroringSessionUnlockedAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+                _sessionGate.Release();
+            }
+
+            if (!ct.IsCancellationRequested)
+            {
+                await StartMirroringSessionAsync(serial, ct).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            await UpdateUiAsync(() => _viewModel.StatusText = $"Reconnect pending ({ex.Message})").ConfigureAwait(false);
+        }
     }
 
     private async Task<StreamProfile> DetectStreamProfileAsync(string serial, CancellationToken ct)
