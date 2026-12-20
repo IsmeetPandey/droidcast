@@ -11,7 +11,7 @@ public sealed record SavedDeviceRecord(string Serial, string Model, string LastI
 /// <summary>
 /// Atomic JSON persistence store for saved Android devices.
 /// </summary>
-public sealed class DeviceStore
+public sealed class DeviceStore : IDisposable
 {
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -37,6 +37,8 @@ public sealed class DeviceStore
     }
 
     public string FilePath => _filePath;
+
+    public void Dispose() => _gate.Dispose();
 
     public async Task<IReadOnlyList<SavedDeviceRecord>> LoadAsync(CancellationToken cancellationToken = default)
     {
@@ -86,13 +88,39 @@ public sealed class DeviceStore
             return [];
         }
 
-        await using FileStream stream = File.OpenRead(_filePath);
-        List<SavedDeviceRecord>? records = await JsonSerializer.DeserializeAsync<List<SavedDeviceRecord>>(
-            stream,
-            JsonOptions,
-            cancellationToken).ConfigureAwait(false);
+        if (new FileInfo(_filePath).Length == 0)
+        {
+            QuarantineCorruptFile();
+            return [];
+        }
 
-        return records ?? [];
+        try
+        {
+            List<SavedDeviceRecord?>? records;
+            await using (FileStream stream = File.OpenRead(_filePath))
+            {
+                records = await JsonSerializer.DeserializeAsync<List<SavedDeviceRecord?>>(
+                    stream,
+                    JsonOptions,
+                    cancellationToken).ConfigureAwait(false);
+            }
+
+            return records?
+                .Where(r => r is not null)
+                .Select(r => r!)
+                .ToList() ?? [];
+        }
+        catch (JsonException)
+        {
+            QuarantineCorruptFile();
+            return [];
+        }
+    }
+
+    private void QuarantineCorruptFile()
+    {
+        string corruptPath = $"{_filePath}.corrupt.{DateTimeOffset.UtcNow:yyyyMMddHHmmssfff}";
+        File.Move(_filePath, corruptPath, overwrite: true);
     }
 
     private async Task WriteAtomicUnlockedAsync(List<SavedDeviceRecord> records, CancellationToken cancellationToken)
@@ -123,9 +151,16 @@ public sealed class DeviceStore
         }
         finally
         {
-            if (File.Exists(tempPath))
+            try
             {
-                File.Delete(tempPath);
+                if (File.Exists(tempPath))
+                {
+                    File.Delete(tempPath);
+                }
+            }
+            catch (IOException)
+            {
+                // Best-effort cleanup of temp file.
             }
         }
     }

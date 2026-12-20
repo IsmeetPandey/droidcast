@@ -1,4 +1,7 @@
+using System.Net;
+using System.Net.Sockets;
 using System.Runtime.CompilerServices;
+using System.Text;
 using DroidCast.Core.Contracts;
 using DroidCast.Core.Debloat;
 using DroidCast.Core.Protocol;
@@ -31,7 +34,7 @@ public sealed class DebloatServiceAndStoreTests : IDisposable
     public async Task SafeUninstallAsync_WritesBackupBeforeRunningAdb_AndBlocksCriticalPackage()
     {
         string historyPath = Path.Combine(_tempDir, "debloat-history.json");
-        var historyStore = new DebloatHistoryStore(historyPath);
+        using var historyStore = new DebloatHistoryStore(historyPath);
 
         IReadOnlyList<DebloatHistoryEntry>? snapshotDuringAdb = null;
         var fakeAdb = new FakeAdbClient(async (_, _) =>
@@ -72,7 +75,7 @@ public sealed class DebloatServiceAndStoreTests : IDisposable
         string directoryAsFilePath = Path.Combine(_tempDir, "history-dir-collision");
         Directory.CreateDirectory(directoryAsFilePath);
 
-        var historyStore = new DebloatHistoryStore(directoryAsFilePath);
+        using var historyStore = new DebloatHistoryStore(directoryAsFilePath);
         var fakeAdb = new FakeAdbClient((_, _) => Task.FromResult(new AdbCommandResult(0, "Success", string.Empty)));
         var service = new DebloatService(fakeAdb, historyStore);
 
@@ -87,7 +90,7 @@ public sealed class DebloatServiceAndStoreTests : IDisposable
     public async Task RestoreAsync_RejectsInvalidPackage_AndRunsInstallExisting()
     {
         string historyPath = Path.Combine(_tempDir, "debloat-history.json");
-        var historyStore = new DebloatHistoryStore(historyPath);
+        using var historyStore = new DebloatHistoryStore(historyPath);
         var fakeAdb = new FakeAdbClient((_, _) => Task.FromResult(new AdbCommandResult(0, "Package com.heytap.browser installed for user: 0", string.Empty)));
         var service = new DebloatService(fakeAdb, historyStore);
 
@@ -105,7 +108,7 @@ public sealed class DebloatServiceAndStoreTests : IDisposable
     public async Task DeviceStore_UpsertsAtomically_WithoutLeavingTempFiles()
     {
         string storePath = Path.Combine(_tempDir, "devices.json");
-        var store = new DeviceStore(storePath);
+        using var store = new DeviceStore(storePath);
 
         await store.UpsertAsync(new SavedDeviceRecord("SER1", "OnePlus 12", "192.168.1.10", 5555));
         await store.UpsertAsync(new SavedDeviceRecord("SER1", "OnePlus 12", "192.168.1.42", 5555));
@@ -120,12 +123,12 @@ public sealed class DebloatServiceAndStoreTests : IDisposable
     }
 
     [Fact]
-    public async Task ListUserZeroPackagesAsync_ParsesAndSortsPackageNames()
+    public async Task ListUserZeroPackagesAsync_ParsesAndSortsPackageNames_SkippingNonPackageLines()
     {
         string historyPath = Path.Combine(_tempDir, "debloat-history.json");
-        var historyStore = new DebloatHistoryStore(historyPath);
+        using var historyStore = new DebloatHistoryStore(historyPath);
         var fakeAdb = new FakeAdbClient((_, _) =>
-            Task.FromResult(new AdbCommandResult(0, "package:com.z.app\r\n\r\npackage:com.a.app\n", string.Empty)));
+            Task.FromResult(new AdbCommandResult(0, "WARNING: ignored line\r\npackage:com.z.app\r\n\r\npackage:com.a.app\n", string.Empty)));
         var service = new DebloatService(fakeAdb, historyStore);
 
         IReadOnlyList<string> packages = await service.ListUserZeroPackagesAsync("OP12SERIAL");
@@ -138,8 +141,8 @@ public sealed class DebloatServiceAndStoreTests : IDisposable
     [Fact]
     public void Stores_DefaultConstructorsUseLocalAppData_AndRejectExplicitWhitespace()
     {
-        var defaultDeviceStore = new DeviceStore();
-        var defaultHistoryStore = new DebloatHistoryStore();
+        using var defaultDeviceStore = new DeviceStore();
+        using var defaultHistoryStore = new DebloatHistoryStore();
 
         Assert.EndsWith(
             Path.Combine("DroidCast", "devices.json"),
@@ -152,6 +155,126 @@ public sealed class DebloatServiceAndStoreTests : IDisposable
 
         Assert.Throws<ContractViolationException>(() => new DeviceStore("   "));
         Assert.Throws<ContractViolationException>(() => new DebloatHistoryStore("   "));
+    }
+
+    [Fact]
+    public async Task AdbClient_TrackDevicesAsync_ParsesLoopbackStreamFrames()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+
+        Task serverTask = Task.Run(async () =>
+        {
+            using TcpClient serverClient = await listener.AcceptTcpClientAsync();
+            await using NetworkStream stream = serverClient.GetStream();
+
+            byte[] reqBuf = new byte[22];
+            int total = 0;
+            while (total < reqBuf.Length)
+            {
+                int read = await stream.ReadAsync(reqBuf.AsMemory(total, reqBuf.Length - total));
+                if (read == 0)
+                {
+                    break;
+                }
+
+                total += read;
+            }
+
+            Assert.Equal("0012host:track-devices", Encoding.ASCII.GetString(reqBuf, 0, total));
+
+            await stream.WriteAsync("OKAY"u8.ToArray());
+
+            byte[] payload1 = Encoding.UTF8.GetBytes("8310cce2\tdevice");
+            byte[] frame1Header = Encoding.ASCII.GetBytes(payload1.Length.ToString("x4"));
+            await stream.WriteAsync(frame1Header);
+            await stream.WriteAsync(payload1);
+
+            await stream.WriteAsync("0000"u8.ToArray());
+            await stream.FlushAsync();
+        });
+
+        var client = new AdbClient(adbServerPort: port);
+        var batches = new List<IReadOnlyList<AdbDeviceRecord>>();
+
+        await foreach (IReadOnlyList<AdbDeviceRecord> batch in client.TrackDevicesAsync())
+        {
+            batches.Add(batch);
+        }
+
+        await serverTask;
+
+        Assert.Equal(2, batches.Count);
+        Assert.Single(batches[0]);
+        Assert.Equal(new AdbDeviceRecord("8310cce2", "device"), batches[0][0]);
+        Assert.Empty(batches[1]);
+    }
+
+    [Fact]
+    public async Task Stores_QuarantineCorruptAndEmptyJson_AndFilterNullEntries()
+    {
+        string deviceCorruptPath = Path.Combine(_tempDir, "devices-corrupt.json");
+        await File.WriteAllTextAsync(deviceCorruptPath, "{not-valid-json");
+        using var deviceStore = new DeviceStore(deviceCorruptPath);
+
+        IReadOnlyList<SavedDeviceRecord> recoveredDevices = await deviceStore.LoadAsync();
+        Assert.Empty(recoveredDevices);
+        Assert.Single(Directory.GetFiles(_tempDir, "devices-corrupt.json.corrupt.*"));
+
+        string deviceEmptyPath = Path.Combine(_tempDir, "devices-empty.json");
+        await File.WriteAllBytesAsync(deviceEmptyPath, []);
+        using var emptyDeviceStore = new DeviceStore(deviceEmptyPath);
+
+        Assert.Empty(await emptyDeviceStore.LoadAsync());
+        Assert.Single(Directory.GetFiles(_tempDir, "devices-empty.json.corrupt.*"));
+
+        string historyCorruptPath = Path.Combine(_tempDir, "history-corrupt.json");
+        await File.WriteAllTextAsync(historyCorruptPath, "[null, {\"Serial\":\"S1\",\"PackageName\":\"com.example.app\",\"TimestampUtc\":\"2026-01-01T00:00:00Z\"}]");
+        using var historyStore = new DebloatHistoryStore(historyCorruptPath);
+
+        IReadOnlyList<DebloatHistoryEntry> filtered = await historyStore.LoadAsync();
+        Assert.Single(filtered);
+        Assert.Equal("com.example.app", filtered[0].PackageName);
+
+        await File.WriteAllTextAsync(historyCorruptPath, "corrupt!");
+        Assert.Empty(await historyStore.LoadAsync());
+        Assert.Single(Directory.GetFiles(_tempDir, "history-corrupt.json.corrupt.*"));
+    }
+
+    [Fact]
+    public async Task DeviceStore_ConcurrentUpserts_SerializeSafelyWithoutTempFiles()
+    {
+        string storePath = Path.Combine(_tempDir, "concurrent-devices.json");
+        using var store = new DeviceStore(storePath);
+
+        Task[] tasks = Enumerable.Range(1, 10)
+            .Select(i => store.UpsertAsync(new SavedDeviceRecord($"SER{i}", $"Model {i}", $"192.168.1.{i}", 5555)))
+            .ToArray();
+
+        await Task.WhenAll(tasks);
+
+        IReadOnlyList<SavedDeviceRecord> loaded = await store.LoadAsync();
+        Assert.Equal(10, loaded.Count);
+        Assert.Empty(Directory.GetFiles(_tempDir, "*.tmp"));
+    }
+
+    [Fact]
+    public async Task DebloatService_TreatsZeroExitWithFailureOutputAsFailed()
+    {
+        string historyPath = Path.Combine(_tempDir, "debloat-failure.json");
+        using var historyStore = new DebloatHistoryStore(historyPath);
+        var fakeAdb = new FakeAdbClient((_, _) =>
+            Task.FromResult(new AdbCommandResult(0, "Failure [DELETE_FAILED_INTERNAL_ERROR]", "Exception occurred")));
+        var service = new DebloatService(fakeAdb, historyStore);
+
+        DebloatActionResult uninstallResult = await service.SafeUninstallAsync("OP12SERIAL", "com.heytap.browser");
+        Assert.False(uninstallResult.Succeeded);
+        Assert.Contains("Exception occurred", uninstallResult.Message, StringComparison.Ordinal);
+        Assert.Contains("DELETE_FAILED_INTERNAL_ERROR", uninstallResult.Message, StringComparison.Ordinal);
+
+        DebloatActionResult restoreResult = await service.RestoreAsync("OP12SERIAL", "com.heytap.browser");
+        Assert.False(restoreResult.Succeeded);
     }
 
     private sealed class FakeAdbClient : IAdbClient

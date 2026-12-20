@@ -19,6 +19,14 @@ public sealed record DebloatActionResult(
 /// </summary>
 public sealed class DebloatService
 {
+    private static readonly string[] ErrorMarkers =
+    [
+        "Failure",
+        "Exception",
+        "Error",
+        "doesn't exist"
+    ];
+
     private readonly IAdbClient _adbClient;
     private readonly DebloatHistoryStore _historyStore;
 
@@ -44,26 +52,22 @@ public sealed class DebloatService
         if (result.ExitCode != 0)
         {
             throw new InvalidOperationException(
-                $"Failed to list user-0 packages on '{serial}' (exit {result.ExitCode}): {result.StdErr.Trim()}");
+                $"Failed to list user-0 packages on '{serial}' (exit {result.ExitCode}): {FormatAdbError(result)}");
         }
 
         var packages = new List<string>();
         foreach (ReadOnlySpan<char> rawLine in result.StdOut.AsSpan().EnumerateLines())
         {
             ReadOnlySpan<char> line = rawLine.Trim();
-            if (line.IsEmpty)
+            if (!line.StartsWith("package:", StringComparison.Ordinal))
             {
                 continue;
             }
 
-            if (line.StartsWith("package:", StringComparison.Ordinal))
+            ReadOnlySpan<char> pkg = line["package:".Length..].Trim();
+            if (!pkg.IsEmpty)
             {
-                line = line["package:".Length..].Trim();
-            }
-
-            if (!line.IsEmpty)
-            {
-                packages.Add(line.ToString());
+                packages.Add(pkg.ToString());
             }
         }
 
@@ -139,8 +143,37 @@ public sealed class DebloatService
 
     private static bool IsAdbPackageCommandSucceeded(AdbCommandResult result) =>
         result.ExitCode == 0 &&
-        !result.StdOut.Contains("Failure", StringComparison.OrdinalIgnoreCase);
+        !ContainsErrorMarker(result.StdOut) &&
+        !ContainsErrorMarker(result.StdErr);
 
-    private static string FormatAdbError(AdbCommandResult result) =>
-        string.IsNullOrWhiteSpace(result.StdErr) ? result.StdOut.Trim() : result.StdErr.Trim();
+    private static bool ContainsErrorMarker(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return false;
+        }
+
+        foreach (string marker in ErrorMarkers)
+        {
+            if (text.Contains(marker, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static string FormatAdbError(AdbCommandResult result)
+    {
+        string stdErr = result.StdErr.Trim();
+        string stdOut = result.StdOut.Trim();
+
+        if (!string.IsNullOrEmpty(stdErr) && !string.IsNullOrEmpty(stdOut))
+        {
+            return $"{stdErr} | {stdOut}";
+        }
+
+        return !string.IsNullOrEmpty(stdErr) ? stdErr : stdOut;
+    }
 }

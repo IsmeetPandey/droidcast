@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
 using System.Net;
@@ -16,17 +17,20 @@ namespace DroidCast.Engine.Adb;
 /// </summary>
 public sealed partial class AdbClient : IAdbClient
 {
-    private const int AdbServerPort = 5037;
-    private const string DefaultPlatformToolsAdb = @"C:\Users\IP\tools\platform-tools\adb.exe";
+    private const int DefaultAdbServerPort = 5037;
     private const string TrackDevicesRequest = "0012host:track-devices";
+    private static readonly TimeSpan DefaultCommandTimeout = TimeSpan.FromSeconds(30);
 
     private readonly string _adbPath;
+    private readonly int _adbServerPort;
 
-    public AdbClient(string? adbExecutablePath = null)
+    public AdbClient(string? adbExecutablePath = null, int adbServerPort = DefaultAdbServerPort)
     {
+        Guard.InRange(adbServerPort, 1, 65535);
         _adbPath = string.IsNullOrWhiteSpace(adbExecutablePath)
             ? ResolveAdbExecutablePath()
             : adbExecutablePath;
+        _adbServerPort = adbServerPort;
     }
 
     [GeneratedRegex(@"inet\s+(\d+\.\d+\.\d+\.\d+)/", RegexOptions.CultureInvariant)]
@@ -40,9 +44,34 @@ public sealed partial class AdbClient : IAdbClient
             return bundledPath;
         }
 
-        if (File.Exists(DefaultPlatformToolsAdb))
+        string? androidHome = Environment.GetEnvironmentVariable("ANDROID_HOME");
+        if (!string.IsNullOrWhiteSpace(androidHome))
         {
-            return DefaultPlatformToolsAdb;
+            string androidHomeAdb = Path.Combine(androidHome, "platform-tools", "adb.exe");
+            if (File.Exists(androidHomeAdb))
+            {
+                return androidHomeAdb;
+            }
+        }
+
+        string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        if (!string.IsNullOrWhiteSpace(localAppData))
+        {
+            string sdkAdb = Path.Combine(localAppData, "Android", "Sdk", "platform-tools", "adb.exe");
+            if (File.Exists(sdkAdb))
+            {
+                return sdkAdb;
+            }
+        }
+
+        string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        if (!string.IsNullOrWhiteSpace(userProfile))
+        {
+            string toolsAdb = Path.Combine(userProfile, "tools", "platform-tools", "adb.exe");
+            if (File.Exists(toolsAdb))
+            {
+                return toolsAdb;
+            }
         }
 
         return "adb.exe";
@@ -51,15 +80,18 @@ public sealed partial class AdbClient : IAdbClient
     public async IAsyncEnumerable<IReadOnlyList<AdbDeviceRecord>> TrackDevicesAsync(
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
-        AdbCommandResult startResult = await RunAsync(["start-server"], cancellationToken).ConfigureAwait(false);
-        if (startResult.ExitCode != 0)
+        if (_adbServerPort == DefaultAdbServerPort)
         {
-            throw new InvalidOperationException(
-                $"Failed to start ADB server (exit {startResult.ExitCode}): {startResult.StdErr.Trim()}");
+            AdbCommandResult startResult = await RunAsync(["start-server"], cancellationToken).ConfigureAwait(false);
+            if (startResult.ExitCode != 0)
+            {
+                throw new InvalidOperationException(
+                    $"Failed to start ADB server (exit {startResult.ExitCode}): {startResult.StdErr.Trim()}");
+            }
         }
 
         using var tcpClient = new TcpClient();
-        await tcpClient.ConnectAsync(IPAddress.Loopback, AdbServerPort, cancellationToken).ConfigureAwait(false);
+        await tcpClient.ConnectAsync(IPAddress.Loopback, _adbServerPort, cancellationToken).ConfigureAwait(false);
         await using NetworkStream stream = tcpClient.GetStream();
 
         byte[] requestBytes = Encoding.ASCII.GetBytes(TrackDevicesRequest);
@@ -119,6 +151,11 @@ public sealed partial class AdbClient : IAdbClient
     {
         Guard.AgainstNull(args);
 
+        using CancellationTokenSource? timeoutCts = cancellationToken == CancellationToken.None
+            ? new CancellationTokenSource(DefaultCommandTimeout)
+            : null;
+        CancellationToken effectiveCt = timeoutCts?.Token ?? cancellationToken;
+
         var startInfo = new ProcessStartInfo
         {
             FileName = _adbPath,
@@ -139,12 +176,12 @@ public sealed partial class AdbClient : IAdbClient
         using var process = Process.Start(startInfo)
             ?? throw new InvalidOperationException($"Failed to start ADB process '{_adbPath}'.");
 
+        Task<string> stdOutTask = process.StandardOutput.ReadToEndAsync(effectiveCt);
+        Task<string> stdErrTask = process.StandardError.ReadToEndAsync(effectiveCt);
+
         try
         {
-            Task<string> stdOutTask = process.StandardOutput.ReadToEndAsync(cancellationToken);
-            Task<string> stdErrTask = process.StandardError.ReadToEndAsync(cancellationToken);
-
-            await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
+            await process.WaitForExitAsync(effectiveCt).ConfigureAwait(false);
 
             string stdOut = await stdOutTask.ConfigureAwait(false);
             string stdErr = await stdErrTask.ConfigureAwait(false);
@@ -153,11 +190,21 @@ public sealed partial class AdbClient : IAdbClient
         }
         catch (OperationCanceledException)
         {
-            if (!process.HasExited)
+            try
             {
-                process.Kill(entireProcessTree: true);
+                if (!process.HasExited)
+                {
+                    process.Kill(entireProcessTree: true);
+                    process.WaitForExit(1000);
+                }
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or Win32Exception)
+            {
+                // Process already exited or could not be terminated.
             }
 
+            await ObserveStreamReadAsync(stdOutTask).ConfigureAwait(false);
+            await ObserveStreamReadAsync(stdErrTask).ConfigureAwait(false);
             throw;
         }
     }
@@ -292,6 +339,18 @@ public sealed partial class AdbClient : IAdbClient
         return RunAsync(
             ["-s", serial, "forward", $"tcp:{localPort.ToString(CultureInfo.InvariantCulture)}", remote],
             cancellationToken);
+    }
+
+    private static async Task ObserveStreamReadAsync(Task<string> task)
+    {
+        try
+        {
+            await task.ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or IOException or ObjectDisposedException)
+        {
+            // Stream read aborted during process cancellation or teardown.
+        }
     }
 
     private static async Task<string> ReadFramedStringAsync(NetworkStream stream, CancellationToken cancellationToken)

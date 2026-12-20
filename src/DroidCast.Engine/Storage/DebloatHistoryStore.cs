@@ -11,7 +11,7 @@ public sealed record DebloatHistoryEntry(string Serial, string PackageName, Date
 /// <summary>
 /// Atomic JSON persistence store for debloat uninstall history.
 /// </summary>
-public sealed class DebloatHistoryStore
+public sealed class DebloatHistoryStore : IDisposable
 {
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -37,6 +37,8 @@ public sealed class DebloatHistoryStore
     }
 
     public string FilePath => _filePath;
+
+    public void Dispose() => _gate.Dispose();
 
     public async Task<IReadOnlyList<DebloatHistoryEntry>> LoadAsync(CancellationToken cancellationToken = default)
     {
@@ -77,13 +79,39 @@ public sealed class DebloatHistoryStore
             return [];
         }
 
-        await using FileStream stream = File.OpenRead(_filePath);
-        List<DebloatHistoryEntry>? entries = await JsonSerializer.DeserializeAsync<List<DebloatHistoryEntry>>(
-            stream,
-            JsonOptions,
-            cancellationToken).ConfigureAwait(false);
+        if (new FileInfo(_filePath).Length == 0)
+        {
+            QuarantineCorruptFile();
+            return [];
+        }
 
-        return entries ?? [];
+        try
+        {
+            List<DebloatHistoryEntry?>? entries;
+            await using (FileStream stream = File.OpenRead(_filePath))
+            {
+                entries = await JsonSerializer.DeserializeAsync<List<DebloatHistoryEntry?>>(
+                    stream,
+                    JsonOptions,
+                    cancellationToken).ConfigureAwait(false);
+            }
+
+            return entries?
+                .Where(e => e is not null)
+                .Select(e => e!)
+                .ToList() ?? [];
+        }
+        catch (JsonException)
+        {
+            QuarantineCorruptFile();
+            return [];
+        }
+    }
+
+    private void QuarantineCorruptFile()
+    {
+        string corruptPath = $"{_filePath}.corrupt.{DateTimeOffset.UtcNow:yyyyMMddHHmmssfff}";
+        File.Move(_filePath, corruptPath, overwrite: true);
     }
 
     private async Task WriteAtomicUnlockedAsync(List<DebloatHistoryEntry> entries, CancellationToken cancellationToken)
@@ -114,9 +142,16 @@ public sealed class DebloatHistoryStore
         }
         finally
         {
-            if (File.Exists(tempPath))
+            try
             {
-                File.Delete(tempPath);
+                if (File.Exists(tempPath))
+                {
+                    File.Delete(tempPath);
+                }
+            }
+            catch (IOException)
+            {
+                // Best-effort cleanup of temp file.
             }
         }
     }
