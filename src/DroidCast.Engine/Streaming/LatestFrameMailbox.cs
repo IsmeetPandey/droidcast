@@ -4,15 +4,23 @@ using DroidCast.Core.Protocol;
 namespace DroidCast.Engine.Streaming;
 
 /// <summary>
-/// Thread-safe, zero-allocation latest-frame mailbox holding at most one unread frame across two preallocated buffers.
+/// Thread-safe, zero-allocation latest-frame mailbox holding at most one unread video frame
+/// across two preallocated buffers plus a dedicated preallocated codec-config slot.
 /// </summary>
 public sealed class LatestFrameMailbox
 {
     private readonly byte[][] _slots;
+    private readonly byte[] _configSlot;
     private readonly ScrcpyPacketMeta[] _metas = new ScrcpyPacketMeta[2];
     private readonly int[] _lengths = new int[2];
     private readonly double[] _readMs = new double[2];
     private readonly object _gate = new();
+
+    private ScrcpyPacketMeta _configMeta;
+    private int _configLength;
+    private double _configReadMs;
+    private bool _hasPendingConfig;
+
     private int _writeIndex;
     private int _readyIndex = -1;
     private long _droppedOverwrites;
@@ -22,6 +30,7 @@ public sealed class LatestFrameMailbox
         Guard.InRange(maxFrameBytes, 1, ScrcpyFrameParser.MaxFrameBytes, nameof(maxFrameBytes));
         MaxFrameBytes = maxFrameBytes;
         _slots = [new byte[maxFrameBytes], new byte[maxFrameBytes]];
+        _configSlot = new byte[maxFrameBytes];
     }
 
     public int MaxFrameBytes { get; }
@@ -29,7 +38,8 @@ public sealed class LatestFrameMailbox
     public long DroppedOverwriteCount => Interlocked.Read(ref _droppedOverwrites);
 
     /// <summary>
-    /// Copies <paramref name="payload"/> into the inactive buffer slot and publishes it as the latest frame.
+    /// Copies <paramref name="payload"/> into the dedicated config slot (for <see cref="ScrcpyPacketMeta.IsConfigPacket"/>)
+    /// or the inactive video buffer slot and publishes it.
     /// </summary>
     public void PublishFrame(ReadOnlySpan<byte> payload, ScrcpyPacketMeta meta, double socketReadMs)
     {
@@ -42,6 +52,16 @@ public sealed class LatestFrameMailbox
 
         lock (_gate)
         {
+            if (meta.IsConfigPacket)
+            {
+                payload.CopyTo(_configSlot);
+                _configMeta = meta;
+                _configLength = payload.Length;
+                _configReadMs = socketReadMs;
+                _hasPendingConfig = true;
+                return;
+            }
+
             if (_readyIndex >= 0)
             {
                 Interlocked.Increment(ref _droppedOverwrites);
@@ -57,7 +77,8 @@ public sealed class LatestFrameMailbox
     }
 
     /// <summary>
-    /// Attempts to consume the latest unread frame into <paramref name="destination"/>.
+    /// Attempts to consume a pending codec-config packet first, or otherwise the latest unread video frame,
+    /// into <paramref name="destination"/>.
     /// </summary>
     public bool TryTakeLatest(
         Span<byte> destination,
@@ -67,6 +88,21 @@ public sealed class LatestFrameMailbox
     {
         lock (_gate)
         {
+            if (_hasPendingConfig)
+            {
+                int configLength = _configLength;
+                Guard.Requires(
+                    destination.Length >= configLength,
+                    $"Destination span length ({destination.Length}) is smaller than frame length ({configLength}).");
+
+                _hasPendingConfig = false;
+                _configSlot.AsSpan(0, configLength).CopyTo(destination);
+                length = configLength;
+                meta = _configMeta;
+                socketReadMs = _configReadMs;
+                return true;
+            }
+
             if (_readyIndex < 0)
             {
                 meta = default;

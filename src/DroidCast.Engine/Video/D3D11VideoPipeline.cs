@@ -4,6 +4,7 @@ using DroidCast.Core.Contracts;
 using DroidCast.Core.Diagnostics;
 using DroidCast.Core.Protocol;
 using FFmpeg.AutoGen;
+using Vortice;
 using Vortice.Direct3D;
 using Vortice.Direct3D11;
 using Vortice.DXGI;
@@ -24,12 +25,16 @@ public sealed unsafe class D3D11VideoPipeline : IDisposable
 {
     private static readonly AVCodecContext_get_format SelectD3D11FormatDelegate = SelectD3D11Format;
 
+    private readonly object _sync = new();
+    private readonly VideoProcessorStream[] _vpStreams = new VideoProcessorStream[1];
+
     private D3D11Device? _device;
     private D3D11DeviceContext? _context;
     private D3D11VideoDevice? _videoDevice;
     private D3D11VideoContext? _videoContext;
     private ID3D11VideoProcessorEnumerator? _vpEnum;
     private ID3D11VideoProcessor? _videoProcessor;
+    private ID3D11VideoProcessorOutputView? _vpOutputView;
     private IDXGISwapChain1? _swapChain;
 
     private bool _allowTearing;
@@ -42,6 +47,7 @@ public sealed unsafe class D3D11VideoPipeline : IDisposable
     private ulong _lastPtsUs;
     private double _smoothedRenderFps = 60.0;
     private double _smoothedCaptureFps = 60.0;
+    private FrameTimingSnapshot _lastSnapshot;
     private bool _disposed;
 
     private AVBufferRef* _hwDeviceCtx;
@@ -49,7 +55,16 @@ public sealed unsafe class D3D11VideoPipeline : IDisposable
     private AVFrame* _frame;
     private AVPacket* _packet;
 
-    public FrameTimingSnapshot LastSnapshot { get; private set; }
+    public FrameTimingSnapshot LastSnapshot
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _lastSnapshot;
+            }
+        }
+    }
 
     /// <summary>
     /// Resolves the directory containing FFmpeg 7.x shared DLLs (<c>avcodec-*.dll</c>).
@@ -93,60 +108,64 @@ public sealed unsafe class D3D11VideoPipeline : IDisposable
     /// </summary>
     public void Initialize(nint hwnd, int width, int height)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
-        Guard.Requires(hwnd != nint.Zero, "HWND must be non-zero.");
-
-        _width = Math.Max(1, width);
-        _height = Math.Max(1, height);
-
-        ffmpeg.RootPath = ResolveFFmpegRootPath();
-
-        try
+        lock (_sync)
         {
-            D3D11CreateDevice(
-                null,
-                DriverType.Hardware,
-                DeviceCreationFlags.BgraSupport | DeviceCreationFlags.VideoSupport,
-                [FeatureLevel.Level_11_1, FeatureLevel.Level_11_0],
-                out _device,
-                out _context).CheckError();
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            Guard.Requires(_device is null && _swapChain is null, "D3D11VideoPipeline is already initialized.");
+            Guard.Requires(hwnd != nint.Zero, "HWND must be non-zero.");
 
-            using (ID3D11Multithread multithread = _device!.QueryInterface<ID3D11Multithread>())
+            _width = Math.Max(1, width);
+            _height = Math.Max(1, height);
+
+            ffmpeg.RootPath = ResolveFFmpegRootPath();
+
+            try
             {
-                multithread.SetMultithreadProtected(true);
+                D3D11CreateDevice(
+                    null,
+                    DriverType.Hardware,
+                    DeviceCreationFlags.BgraSupport | DeviceCreationFlags.VideoSupport,
+                    [FeatureLevel.Level_11_1, FeatureLevel.Level_11_0],
+                    out _device,
+                    out _context).CheckError();
+
+                using (ID3D11Multithread multithread = _device!.QueryInterface<ID3D11Multithread>())
+                {
+                    multithread.SetMultithreadProtected(true);
+                }
+
+                _videoDevice = _device.QueryInterface<D3D11VideoDevice>();
+                _videoContext = _context!.QueryInterface<D3D11VideoContext>();
+
+                using IDXGIDevice dxgiDevice = _device.QueryInterface<IDXGIDevice>();
+                using IDXGIAdapter adapter = dxgiDevice.GetAdapter();
+                using IDXGIFactory2 factory2 = adapter.GetParent<IDXGIFactory2>();
+                using IDXGIFactory5? factory5 = factory2.QueryInterfaceOrNull<IDXGIFactory5>();
+                _allowTearing = factory5 is not null && factory5.PresentAllowTearing;
+
+                var swapChainDesc = new SwapChainDescription1
+                {
+                    Width = (uint)_width,
+                    Height = (uint)_height,
+                    Format = Format.B8G8R8A8_UNorm,
+                    BufferCount = 2,
+                    BufferUsage = Usage.RenderTargetOutput,
+                    SampleDescription = new SampleDescription(1, 0),
+                    SwapEffect = SwapEffect.FlipDiscard,
+                    Flags = _allowTearing ? SwapChainFlags.AllowTearing : SwapChainFlags.None
+                };
+
+                _swapChain = factory2.CreateSwapChainForHwnd(_device, hwnd, swapChainDesc);
+                factory2.MakeWindowAssociation(hwnd, WindowAssociationFlags.IgnoreAltEnter);
+
+                InitializeVideoProcessor(_width, _height, _width, _height);
+                InitializeFFmpegD3D11VA();
             }
-
-            _videoDevice = _device.QueryInterface<D3D11VideoDevice>();
-            _videoContext = _context!.QueryInterface<D3D11VideoContext>();
-
-            using IDXGIDevice dxgiDevice = _device.QueryInterface<IDXGIDevice>();
-            using IDXGIAdapter adapter = dxgiDevice.GetAdapter();
-            using IDXGIFactory2 factory2 = adapter.GetParent<IDXGIFactory2>();
-            using IDXGIFactory5? factory5 = factory2.QueryInterfaceOrNull<IDXGIFactory5>();
-            _allowTearing = factory5 is not null && factory5.PresentAllowTearing;
-
-            var swapChainDesc = new SwapChainDescription1
+            catch
             {
-                Width = (uint)_width,
-                Height = (uint)_height,
-                Format = Format.B8G8R8A8_UNorm,
-                BufferCount = 2,
-                BufferUsage = Usage.RenderTargetOutput,
-                SampleDescription = new SampleDescription(1, 0),
-                SwapEffect = SwapEffect.FlipDiscard,
-                Flags = _allowTearing ? SwapChainFlags.AllowTearing : SwapChainFlags.None
-            };
-
-            _swapChain = factory2.CreateSwapChainForHwnd(_device, hwnd, swapChainDesc);
-            factory2.MakeWindowAssociation(hwnd, WindowAssociationFlags.IgnoreAltEnter);
-
-            InitializeVideoProcessor(_width, _height, _width, _height);
-            InitializeFFmpegD3D11VA();
-        }
-        catch
-        {
-            DisposeNativeResources();
-            throw;
+                DisposeNativeResources();
+                throw;
+            }
         }
     }
 
@@ -159,58 +178,66 @@ public sealed unsafe class D3D11VideoPipeline : IDisposable
         double socketReadMs,
         long mailboxOverwrites)
     {
-        if (_disposed || _codecCtx == null || _swapChain is null || nal.IsEmpty)
+        if (nal.IsEmpty)
         {
             return;
         }
 
-        long t0 = Stopwatch.GetTimestamp();
-        int sendResult;
-        fixed (byte* ptr = nal)
+        lock (_sync)
         {
-            _packet->data = ptr;
-            _packet->size = nal.Length;
-            _packet->pts = meta.IsConfigPacket ? ffmpeg.AV_NOPTS_VALUE : (long)meta.PtsUs;
-
-            sendResult = ffmpeg.avcodec_send_packet(_codecCtx, _packet);
-            _packet->data = null;
-            _packet->size = 0;
-        }
-
-        if (sendResult < 0)
-        {
-            Interlocked.Increment(ref _decodeErrors);
-            return;
-        }
-
-        while (ffmpeg.avcodec_receive_frame(_codecCtx, _frame) == 0)
-        {
-            long t1 = Stopwatch.GetTimestamp();
-            try
+            if (_disposed || _codecCtx == null || _swapChain is null)
             {
-                PresentD3D11Frame(_frame);
-            }
-            finally
-            {
-                ffmpeg.av_frame_unref(_frame);
+                return;
             }
 
-            long t2 = Stopwatch.GetTimestamp();
-            double decodeMs = Math.Max(0.0, Stopwatch.GetElapsedTime(t0, t1).TotalMilliseconds);
-            double presentMs = Math.Max(0.0, Stopwatch.GetElapsedTime(t1, t2).TotalMilliseconds);
+            long t0 = Stopwatch.GetTimestamp();
+            int sendResult;
+            fixed (byte* ptr = nal)
+            {
+                _packet->data = ptr;
+                _packet->size = nal.Length;
+                _packet->pts = meta.IsConfigPacket ? ffmpeg.AV_NOPTS_VALUE : (long)meta.PtsUs;
 
-            UpdateFpsEstimates(t2, meta);
+                sendResult = ffmpeg.avcodec_send_packet(_codecCtx, _packet);
+                _packet->data = null;
+                _packet->size = 0;
+            }
 
-            LastSnapshot = new FrameTimingSnapshot(
-                _smoothedCaptureFps,
-                _smoothedRenderFps,
-                Math.Max(0.0, socketReadMs),
-                decodeMs,
-                presentMs,
-                Math.Max(0, mailboxOverwrites),
-                Interlocked.Read(ref _decodeErrors));
+            if (sendResult < 0 && sendResult != ffmpeg.AVERROR(ffmpeg.EAGAIN))
+            {
+                Interlocked.Increment(ref _decodeErrors);
+                return;
+            }
 
-            t0 = t2;
+            while (ffmpeg.avcodec_receive_frame(_codecCtx, _frame) == 0)
+            {
+                long t1 = Stopwatch.GetTimestamp();
+                try
+                {
+                    PresentD3D11Frame(_frame);
+                }
+                finally
+                {
+                    ffmpeg.av_frame_unref(_frame);
+                }
+
+                long t2 = Stopwatch.GetTimestamp();
+                double decodeMs = Math.Max(0.0, Stopwatch.GetElapsedTime(t0, t1).TotalMilliseconds);
+                double presentMs = Math.Max(0.0, Stopwatch.GetElapsedTime(t1, t2).TotalMilliseconds);
+
+                UpdateFpsEstimates(t2, meta);
+
+                _lastSnapshot = new FrameTimingSnapshot(
+                    _smoothedCaptureFps,
+                    _smoothedRenderFps,
+                    Math.Max(0.0, socketReadMs),
+                    decodeMs,
+                    presentMs,
+                    Math.Max(0, mailboxOverwrites),
+                    Interlocked.Read(ref _decodeErrors));
+
+                t0 = t2;
+            }
         }
     }
 
@@ -219,30 +246,42 @@ public sealed unsafe class D3D11VideoPipeline : IDisposable
     /// </summary>
     public void Resize(int width, int height)
     {
-        if (_disposed || _swapChain is null || _videoDevice is null)
+        if (width <= 0 || height <= 0)
         {
             return;
         }
 
-        _width = Math.Max(1, width);
-        _height = Math.Max(1, height);
+        lock (_sync)
+        {
+            if (_disposed || _swapChain is null || _videoDevice is null)
+            {
+                return;
+            }
 
-        _swapChain.ResizeBuffers(
-            2,
-            (uint)_width,
-            (uint)_height,
-            Format.B8G8R8A8_UNorm,
-            _allowTearing ? SwapChainFlags.AllowTearing : SwapChainFlags.None);
+            _width = width;
+            _height = height;
 
-        int inputW = _vpInputWidth > 0 ? _vpInputWidth : _width;
-        int inputH = _vpInputHeight > 0 ? _vpInputHeight : _height;
-        InitializeVideoProcessor(inputW, inputH, _width, _height);
+            ReleaseVideoProcessorResources();
+
+            _swapChain.ResizeBuffers(
+                2,
+                (uint)_width,
+                (uint)_height,
+                Format.B8G8R8A8_UNorm,
+                _allowTearing ? SwapChainFlags.AllowTearing : SwapChainFlags.None);
+
+            int inputW = _vpInputWidth > 0 ? _vpInputWidth : _width;
+            int inputH = _vpInputHeight > 0 ? _vpInputHeight : _height;
+            InitializeVideoProcessor(inputW, inputH, _width, _height);
+        }
     }
 
     private void InitializeVideoProcessor(int inputWidth, int inputHeight, int outputWidth, int outputHeight)
     {
         _vpInputWidth = Math.Max(1, inputWidth);
         _vpInputHeight = Math.Max(1, inputHeight);
+
+        ReleaseVideoProcessorResources();
 
         var contentDesc = new VideoProcessorContentDescription
         {
@@ -254,10 +293,25 @@ public sealed unsafe class D3D11VideoPipeline : IDisposable
             Usage = VideoUsage.PlaybackNormal
         };
 
-        _vpEnum?.Dispose();
-        _videoProcessor?.Dispose();
         _vpEnum = _videoDevice!.CreateVideoProcessorEnumerator(contentDesc);
         _videoProcessor = _videoDevice.CreateVideoProcessor(_vpEnum, 0);
+
+        using D3D11Texture2D backBuffer = _swapChain!.GetBuffer<D3D11Texture2D>(0);
+        var outDesc = new VideoProcessorOutputViewDescription
+        {
+            ViewDimension = VideoProcessorOutputViewDimension.Texture2D
+        };
+        _vpOutputView = _videoDevice.CreateVideoProcessorOutputView(backBuffer, _vpEnum, outDesc);
+    }
+
+    private void ReleaseVideoProcessorResources()
+    {
+        _vpOutputView?.Dispose();
+        _vpOutputView = null;
+        _videoProcessor?.Dispose();
+        _videoProcessor = null;
+        _vpEnum?.Dispose();
+        _vpEnum = null;
     }
 
     private void InitializeFFmpegD3D11VA()
@@ -315,9 +369,15 @@ public sealed unsafe class D3D11VideoPipeline : IDisposable
 
     private void PresentD3D11Frame(AVFrame* frame)
     {
+        if (frame->format != (int)AVPixelFormat.AV_PIX_FMT_D3D11)
+        {
+            Interlocked.Increment(ref _decodeErrors);
+            return;
+        }
+
         nint texPtr = (nint)frame->data[0];
         uint arraySlice = (uint)(nint)frame->data[1];
-        if (texPtr == nint.Zero)
+        if (texPtr == nint.Zero || _vpOutputView is null)
         {
             return;
         }
@@ -330,35 +390,68 @@ public sealed unsafe class D3D11VideoPipeline : IDisposable
             InitializeVideoProcessor((int)texDesc.Width, (int)texDesc.Height, _width, _height);
         }
 
-        using D3D11Texture2D backBuffer = _swapChain!.GetBuffer<D3D11Texture2D>(0);
+        int frameWidth = frame->width > 0 ? frame->width : (int)texDesc.Width;
+        int frameHeight = frame->height > 0 ? frame->height : (int)texDesc.Height;
 
         var inDesc = new VideoProcessorInputViewDescription
         {
             ViewDimension = VideoProcessorInputViewDimension.Texture2D,
             Texture2D = new Texture2DVideoProcessorInputView { ArraySlice = arraySlice }
         };
-        var outDesc = new VideoProcessorOutputViewDescription
-        {
-            ViewDimension = VideoProcessorOutputViewDimension.Texture2D
-        };
 
         using ID3D11VideoProcessorInputView inView = _videoDevice!.CreateVideoProcessorInputView(inputTex, _vpEnum!, inDesc);
-        using ID3D11VideoProcessorOutputView outView = _videoDevice.CreateVideoProcessorOutputView(backBuffer, _vpEnum!, outDesc);
 
-        var stream = new VideoProcessorStream
+        var sourceRect = new RawRect(0, 0, frameWidth, frameHeight);
+        var destRect = ComputeAspectFitRect(frameWidth, frameHeight, _width, _height);
+        var outputRect = new RawRect(0, 0, _width, _height);
+
+        _videoContext!.VideoProcessorSetStreamSourceRect(_videoProcessor!, 0, true, sourceRect);
+        _videoContext.VideoProcessorSetStreamDestRect(_videoProcessor!, 0, true, destRect);
+        _videoContext.VideoProcessorSetOutputTargetRect(_videoProcessor!, true, outputRect);
+
+        _vpStreams[0] = new VideoProcessorStream
         {
             Enable = true,
             InputSurface = inView
         };
 
-        _videoContext!.VideoProcessorBlt(_videoProcessor!, outView, 0, 1, [stream]);
+        try
+        {
+            _videoContext.VideoProcessorBlt(_videoProcessor!, _vpOutputView!, 0, 1, _vpStreams);
+        }
+        finally
+        {
+            _vpStreams[0] = default;
+        }
 
         PresentFlags presentFlags = _allowTearing ? PresentFlags.AllowTearing : PresentFlags.None;
-        SharpGen.Runtime.Result res = _swapChain.Present(0, presentFlags);
+        SharpGen.Runtime.Result res = _swapChain!.Present(0, presentFlags);
         if (res == D3D11ResultCode.DeviceRemoved || res == D3D11ResultCode.DeviceReset)
         {
             throw new InvalidOperationException("D3D11 device lost; reinitialization required.");
         }
+    }
+
+    private static RawRect ComputeAspectFitRect(int srcWidth, int srcHeight, int dstWidth, int dstHeight)
+    {
+        if (srcWidth <= 0 || srcHeight <= 0 || dstWidth <= 0 || dstHeight <= 0)
+        {
+            return new RawRect(0, 0, Math.Max(1, dstWidth), Math.Max(1, dstHeight));
+        }
+
+        double srcAspect = (double)srcWidth / srcHeight;
+        double dstAspect = (double)dstWidth / dstHeight;
+
+        if (srcAspect > dstAspect)
+        {
+            int fitHeight = Math.Clamp((int)Math.Round(dstWidth / srcAspect), 1, dstHeight);
+            int top = (dstHeight - fitHeight) / 2;
+            return new RawRect(0, top, dstWidth, top + fitHeight);
+        }
+
+        int fitWidth = Math.Clamp((int)Math.Round(dstHeight * srcAspect), 1, dstWidth);
+        int left = (dstWidth - fitWidth) / 2;
+        return new RawRect(left, 0, left + fitWidth, dstHeight);
     }
 
     private void UpdateFpsEstimates(long presentTimestamp, ScrcpyPacketMeta meta)
@@ -396,6 +489,8 @@ public sealed unsafe class D3D11VideoPipeline : IDisposable
 
     private void DisposeNativeResources()
     {
+        _vpStreams[0] = default;
+
         if (_packet != null)
         {
             fixed (AVPacket** p = &_packet)
@@ -428,12 +523,9 @@ public sealed unsafe class D3D11VideoPipeline : IDisposable
             }
         }
 
+        ReleaseVideoProcessorResources();
         _swapChain?.Dispose();
         _swapChain = null;
-        _videoProcessor?.Dispose();
-        _videoProcessor = null;
-        _vpEnum?.Dispose();
-        _vpEnum = null;
         _videoContext?.Dispose();
         _videoContext = null;
         _videoDevice?.Dispose();
@@ -446,12 +538,15 @@ public sealed unsafe class D3D11VideoPipeline : IDisposable
 
     public void Dispose()
     {
-        if (_disposed)
+        lock (_sync)
         {
-            return;
-        }
+            if (_disposed)
+            {
+                return;
+            }
 
-        _disposed = true;
-        DisposeNativeResources();
+            _disposed = true;
+            DisposeNativeResources();
+        }
     }
 }

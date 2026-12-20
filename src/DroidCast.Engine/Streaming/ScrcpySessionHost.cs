@@ -17,10 +17,12 @@ public sealed class ScrcpySessionHost : IAsyncDisposable
     private const string RemoteAbstractSocketName = "localabstract:scrcpy";
     private static readonly TimeSpan ConnectRetryTimeout = TimeSpan.FromSeconds(3);
     private static readonly TimeSpan ConnectRetryInterval = TimeSpan.FromMilliseconds(75);
+    private static readonly TimeSpan ForwardRemoveTimeout = TimeSpan.FromSeconds(2);
 
     private readonly IAdbClient _adb;
     private readonly LatestFrameMailbox _mailbox;
     private readonly StreamSessionStateMachine _stateMachine = new();
+    private readonly object _stateLock = new();
     private readonly SemaphoreSlim _controlWriteLock = new(1, 1);
 
     private TcpClient? _videoSocket;
@@ -29,6 +31,9 @@ public sealed class ScrcpySessionHost : IAsyncDisposable
     private CancellationTokenSource? _cts;
     private Task<AdbCommandResult>? _serverTask;
     private Task? _readerTask;
+    private string _serial = string.Empty;
+    private int _localPort;
+    private bool _forwardCreated;
     private int _disposed;
 
     public ScrcpySessionHost(IAdbClient adb, LatestFrameMailbox mailbox)
@@ -37,7 +42,17 @@ public sealed class ScrcpySessionHost : IAsyncDisposable
         _mailbox = Guard.AgainstNull(mailbox, nameof(mailbox));
     }
 
-    public StreamState State => _stateMachine.CurrentState;
+    public StreamState State
+    {
+        get
+        {
+            lock (_stateLock)
+            {
+                return _stateMachine.CurrentState;
+            }
+        }
+    }
+
     public ScrcpyVideoStreamHeader VideoMeta { get; private set; }
     public string DeviceName { get; private set; } = string.Empty;
 
@@ -61,8 +76,11 @@ public sealed class ScrcpySessionHost : IAsyncDisposable
         Guard.InRange(maxFps, 1, 240);
         Guard.Requires(bitRate > 0, "BitRate must be greater than zero.");
 
-        _stateMachine.Apply(new StreamEvent.StartRequested(maxFps, bitRate));
+        ApplyState(new StreamEvent.StartRequested(maxFps, bitRate));
 
+        _serial = serial;
+        _localPort = localPort;
+        _forwardCreated = false;
         _cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         CancellationToken sessionCt = _cts.Token;
 
@@ -82,9 +100,11 @@ public sealed class ScrcpySessionHost : IAsyncDisposable
                 string reason = string.IsNullOrWhiteSpace(forwardResult.StdErr)
                     ? $"ADB forward failed with exit code {forwardResult.ExitCode}."
                     : forwardResult.StdErr.Trim();
-                _stateMachine.Apply(new StreamEvent.FatalError(reason));
+                ApplyState(new StreamEvent.FatalError(reason));
                 throw new InvalidOperationException(reason);
             }
+
+            _forwardCreated = true;
 
             string serverCommand = string.Create(
                 CultureInfo.InvariantCulture,
@@ -95,7 +115,7 @@ public sealed class ScrcpySessionHost : IAsyncDisposable
             NetworkStream videoStream = await ConnectAndReadHeadersWithRetryAsync(localPort, sessionCt)
                 .ConfigureAwait(false);
 
-            _stateMachine.Apply(new StreamEvent.ServerReady());
+            ApplyState(new StreamEvent.ServerReady());
 
             _readerTask = Task.Factory.StartNew(
                 () => ReadLoopAsync(videoStream, sessionCt),
@@ -103,8 +123,19 @@ public sealed class ScrcpySessionHost : IAsyncDisposable
                 TaskCreationOptions.LongRunning,
                 TaskScheduler.Default).Unwrap();
         }
-        catch
+        catch (OperationCanceledException)
         {
+            ApplyState(new StreamEvent.StopRequested());
+            await CleanupSessionResourcesAsync().ConfigureAwait(false);
+            throw;
+        }
+        catch (Exception ex)
+        {
+            if (State != StreamState.Faulted)
+            {
+                ApplyState(new StreamEvent.FatalError(ex.Message));
+            }
+
             await CleanupSessionResourcesAsync().ConfigureAwait(false);
             throw;
         }
@@ -120,22 +151,42 @@ public sealed class ScrcpySessionHost : IAsyncDisposable
             return;
         }
 
-        NetworkStream? controlStream = _controlStream;
-        if (controlStream is null)
-        {
-            return;
-        }
-
         byte[] msg = ScrcpyFrameParser.BuildSetDisplayPowerMessage(screenOn);
-        await _controlWriteLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            await controlStream.WriteAsync(msg, ct).ConfigureAwait(false);
-            await controlStream.FlushAsync(ct).ConfigureAwait(false);
+            await _controlWriteLock.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                if (Volatile.Read(ref _disposed) != 0)
+                {
+                    return;
+                }
+
+                NetworkStream? controlStream = _controlStream;
+                if (controlStream is null)
+                {
+                    return;
+                }
+
+                await controlStream.WriteAsync(msg, ct).ConfigureAwait(false);
+                await controlStream.FlushAsync(ct).ConfigureAwait(false);
+            }
+            finally
+            {
+                _controlWriteLock.Release();
+            }
         }
-        finally
+        catch (ObjectDisposedException)
         {
-            _controlWriteLock.Release();
+            // Expected if session is concurrently disposed during shutdown.
+        }
+    }
+
+    private StreamTransitionResult ApplyState(StreamEvent ev)
+    {
+        lock (_stateLock)
+        {
+            return _stateMachine.Apply(ev);
         }
     }
 
@@ -154,7 +205,7 @@ public sealed class ScrcpySessionHost : IAsyncDisposable
                 {
                     Exception ex = completedServer.Exception?.GetBaseException()
                         ?? new InvalidOperationException("scrcpy server launch failed.");
-                    _stateMachine.Apply(new StreamEvent.FatalError(ex.Message));
+                    ApplyState(new StreamEvent.FatalError(ex.Message));
                     throw ex;
                 }
 
@@ -163,7 +214,7 @@ public sealed class ScrcpySessionHost : IAsyncDisposable
                     string err = string.IsNullOrWhiteSpace(completedServer.Result.StdErr)
                         ? $"scrcpy server exited with code {completedServer.Result.ExitCode}."
                         : completedServer.Result.StdErr.Trim();
-                    _stateMachine.Apply(new StreamEvent.FatalError(err));
+                    ApplyState(new StreamEvent.FatalError(err));
                     throw new InvalidOperationException(err);
                 }
             }
@@ -191,7 +242,7 @@ public sealed class ScrcpySessionHost : IAsyncDisposable
                 await videoStream.ReadExactlyAsync(metaBuf, ct).ConfigureAwait(false);
                 if (!ScrcpyFrameParser.TryParseVideoStreamHeader(metaBuf, out ScrcpyVideoStreamHeader meta))
                 {
-                    _stateMachine.Apply(new StreamEvent.FatalError("Invalid scrcpy video header"));
+                    ApplyState(new StreamEvent.FatalError("Invalid scrcpy video header"));
                     throw new InvalidDataException("Invalid scrcpy video stream metadata header.");
                 }
 
@@ -210,7 +261,7 @@ public sealed class ScrcpySessionHost : IAsyncDisposable
                 if (Stopwatch.GetElapsedTime(startTimestamp) >= ConnectRetryTimeout)
                 {
                     string message = $"Timed out connecting to scrcpy server on 127.0.0.1:{localPort}: {lastTransientError.Message}";
-                    _stateMachine.Apply(new StreamEvent.FatalError(message));
+                    ApplyState(new StreamEvent.FatalError(message));
                     throw new TimeoutException(message, lastTransientError);
                 }
 
@@ -239,7 +290,7 @@ public sealed class ScrcpySessionHost : IAsyncDisposable
 
                 if (ScrcpyFrameParser.TryParsePacketHeader(hdrBuf, out ScrcpyPacketMeta meta) != FrameParseStatus.Ok)
                 {
-                    _stateMachine.Apply(new StreamEvent.FatalError("Invalid packet header"));
+                    ApplyState(new StreamEvent.FatalError("Invalid packet header"));
                     break;
                 }
 
@@ -247,9 +298,9 @@ public sealed class ScrcpySessionHost : IAsyncDisposable
                 double readMs = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
 
                 _mailbox.PublishFrame(frameBuf.AsSpan(0, meta.PacketSize), meta, readMs);
-                if (_stateMachine.CurrentState == StreamState.StartingSession)
+                if (State == StreamState.StartingSession)
                 {
-                    _stateMachine.Apply(new StreamEvent.FirstFrameReceived());
+                    ApplyState(new StreamEvent.FirstFrameReceived());
                 }
             }
         }
@@ -259,48 +310,74 @@ public sealed class ScrcpySessionHost : IAsyncDisposable
         }
         catch (Exception ex) when (ex is IOException or EndOfStreamException or ObjectDisposedException)
         {
-            _stateMachine.Apply(new StreamEvent.SocketDisconnected(ex.Message));
+            ApplyState(new StreamEvent.SocketDisconnected(ex.Message));
+        }
+        catch (Exception ex)
+        {
+            ApplyState(new StreamEvent.FatalError(ex.Message));
         }
     }
 
     private async Task CleanupSessionResourcesAsync()
     {
-        _cts?.Cancel();
-
-        if (_readerTask is not null)
+        try
         {
-            try
-            {
-                await _readerTask.ConfigureAwait(false);
-            }
-            catch (Exception ex) when (ex is OperationCanceledException or IOException or ObjectDisposedException)
-            {
-                // Expected on teardown.
-            }
-            _readerTask = null;
-        }
+            _cts?.Cancel();
 
-        if (_serverTask is not null)
+            _controlStream?.Dispose();
+            _controlStream = null;
+            _controlSocket?.Dispose();
+            _controlSocket = null;
+            _videoSocket?.Dispose();
+            _videoSocket = null;
+
+            if (_readerTask is not null)
+            {
+                try
+                {
+                    await _readerTask.ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is OperationCanceledException or IOException or ObjectDisposedException)
+                {
+                    // Expected on teardown.
+                }
+                _readerTask = null;
+            }
+
+            if (_serverTask is not null)
+            {
+                try
+                {
+                    await _serverTask.ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is OperationCanceledException or IOException or InvalidOperationException)
+                {
+                    // Expected when adb shell process is terminated on teardown.
+                }
+                _serverTask = null;
+            }
+
+            if (_forwardCreated && !string.IsNullOrEmpty(_serial))
+            {
+                _forwardCreated = false;
+                try
+                {
+                    using var removeCts = new CancellationTokenSource(ForwardRemoveTimeout);
+                    await _adb.RunAsync(
+                        ["-s", _serial, "forward", "--remove", $"tcp:{_localPort.ToString(CultureInfo.InvariantCulture)}"],
+                        removeCts.Token).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is OperationCanceledException or IOException or InvalidOperationException)
+                {
+                    // Best-effort forward cleanup on teardown.
+                }
+            }
+        }
+        finally
         {
-            try
-            {
-                await _serverTask.ConfigureAwait(false);
-            }
-            catch (Exception ex) when (ex is OperationCanceledException or IOException or InvalidOperationException)
-            {
-                // Expected when adb shell process is terminated on teardown.
-            }
-            _serverTask = null;
+            _cts?.Dispose();
+            _cts = null;
         }
-
-        _controlStream?.Dispose();
-        _controlStream = null;
-        _controlSocket?.Dispose();
-        _controlSocket = null;
-        _videoSocket?.Dispose();
-        _videoSocket = null;
-        _cts?.Dispose();
-        _cts = null;
     }
 
     public async ValueTask DisposeAsync()
@@ -312,6 +389,6 @@ public sealed class ScrcpySessionHost : IAsyncDisposable
 
         await CleanupSessionResourcesAsync().ConfigureAwait(false);
         _controlWriteLock.Dispose();
-        _stateMachine.Apply(new StreamEvent.StopRequested());
+        ApplyState(new StreamEvent.StopRequested());
     }
 }

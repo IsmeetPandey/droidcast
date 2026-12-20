@@ -32,6 +32,38 @@ public sealed class LatestFrameMailboxTests
     }
 
     [Fact]
+    public void PublishFrame_PreservesConfigPacket_WhenIdrArrivesBeforeConsume()
+    {
+        var mailbox = new LatestFrameMailbox(maxFrameBytes: 1024);
+        byte[] spsPps = [0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x28];
+        byte[] idrFrame = [0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84];
+        byte[] pFrame = [0x00, 0x00, 0x00, 0x01, 0x41, 0x9A];
+
+        mailbox.PublishFrame(spsPps, new ScrcpyPacketMeta(0, true, false, spsPps.Length), 0.3);
+        mailbox.PublishFrame(idrFrame, new ScrcpyPacketMeta(1000, false, true, idrFrame.Length), 0.6);
+        mailbox.PublishFrame(pFrame, new ScrcpyPacketMeta(2000, false, false, pFrame.Length), 0.9);
+
+        Assert.Equal(1, mailbox.DroppedOverwriteCount);
+
+        byte[] dest = new byte[1024];
+
+        Assert.True(mailbox.TryTakeLatest(dest, out ScrcpyPacketMeta configMeta, out int configLen, out double configReadMs));
+        Assert.True(configMeta.IsConfigPacket);
+        Assert.Equal(spsPps.Length, configLen);
+        Assert.Equal(0.3, configReadMs);
+        Assert.Equal(spsPps, dest[..configLen]);
+
+        Assert.True(mailbox.TryTakeLatest(dest, out ScrcpyPacketMeta videoMeta, out int videoLen, out double videoReadMs));
+        Assert.False(videoMeta.IsConfigPacket);
+        Assert.Equal(2000UL, videoMeta.PtsUs);
+        Assert.Equal(pFrame.Length, videoLen);
+        Assert.Equal(0.9, videoReadMs);
+        Assert.Equal(pFrame, dest[..videoLen]);
+
+        Assert.False(mailbox.TryTakeLatest(dest, out _, out _, out _));
+    }
+
+    [Fact]
     public void PublishFrame_RejectsEmptyOrOversizedPayload()
     {
         const int maxFrameBytes = 64;
@@ -69,19 +101,24 @@ public sealed class LatestFrameMailboxTests
         {
             byte[] src = new byte[maxFrameBytes];
             startGate.Wait();
-            for (int seq = 1; seq <= totalFrames; seq++)
+            try
             {
-                int len = 16 + (seq % (maxFrameBytes - 15));
-                byte fill = unchecked((byte)(seq * 31));
-                src.AsSpan(0, len).Fill(fill);
-                BinaryPrimitives.WriteInt32LittleEndian(src.AsSpan(0, 4), seq);
-                BinaryPrimitives.WriteInt32LittleEndian(src.AsSpan(len - 4, 4), seq);
+                for (int seq = 1; seq <= totalFrames; seq++)
+                {
+                    int len = 16 + (seq % (maxFrameBytes - 15));
+                    byte fill = unchecked((byte)(seq * 31));
+                    src.AsSpan(0, len).Fill(fill);
+                    BinaryPrimitives.WriteInt32LittleEndian(src.AsSpan(0, 4), seq);
+                    BinaryPrimitives.WriteInt32LittleEndian(src.AsSpan(len - 4, 4), seq);
 
-                var meta = new ScrcpyPacketMeta((ulong)seq, false, seq % 30 == 1, len);
-                mailbox.PublishFrame(src.AsSpan(0, len), meta, seq * 0.01);
+                    var meta = new ScrcpyPacketMeta((ulong)seq, false, seq % 30 == 1, len);
+                    mailbox.PublishFrame(src.AsSpan(0, len), meta, seq * 0.01);
+                }
             }
-
-            Volatile.Write(ref writerDone, 1);
+            finally
+            {
+                Volatile.Write(ref writerDone, 1);
+            }
         });
 
         Task reader = Task.Run(() =>
