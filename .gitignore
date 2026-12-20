@@ -17,6 +17,9 @@ coverage/
 *.coverage
 *.coveragexml
 
+# Native dependencies
+native-deps/
+
 # Logs & temp
 *.log
 *.tmp

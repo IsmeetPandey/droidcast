@@ -56,27 +56,53 @@ public static class Guard
     }
 
     /// <summary>
-    /// Ensures <paramref name="value"/> lies within the inclusive interval [<paramref name="min"/>, <paramref name="max"/>].
+    /// Ensures <paramref name="value"/> lies within the inclusive interval [<paramref name="minInclusive"/>, <paramref name="maxInclusive"/>].
     /// </summary>
     public static T InRange<T>(
         T value,
-        T min,
-        T max,
+        T minInclusive,
+        T maxInclusive,
         [CallerArgumentExpression(nameof(value))] string? paramName = null)
         where T : IComparable<T>
     {
-        if (min.CompareTo(max) > 0)
+        string targetName = paramName ?? "value";
+
+        if (value is null)
         {
-            throw new ContractViolationException(
-                $"Invalid range for '{paramName ?? "value"}': min ({min}) must not exceed max ({max}).");
+            throw new ContractViolationException($"Value '{targetName}' cannot be null.");
         }
 
-        if (value.CompareTo(min) < 0 || value.CompareTo(max) > 0)
+        if (minInclusive is null)
+        {
+            throw new ContractViolationException($"Minimum bound for '{targetName}' cannot be null.");
+        }
+
+        if (maxInclusive is null)
+        {
+            throw new ContractViolationException($"Maximum bound for '{targetName}' cannot be null.");
+        }
+
+        if (IsNaN(value) || IsNaN(minInclusive) || IsNaN(maxInclusive))
+        {
+            throw new ContractViolationException($"Value and bounds for '{targetName}' cannot be NaN.");
+        }
+
+        if (minInclusive.CompareTo(maxInclusive) > 0)
         {
             throw new ContractViolationException(
-                $"Value '{paramName ?? "value"}' ({value}) must be in range [{min}, {max}].");
+                $"Invalid range for '{targetName}': min ({minInclusive}) must not exceed max ({maxInclusive}).");
+        }
+
+        if (value.CompareTo(minInclusive) < 0 || value.CompareTo(maxInclusive) > 0)
+        {
+            throw new ContractViolationException(
+                $"Value '{targetName}' ({value}) must be in range [{minInclusive}, {maxInclusive}].");
         }
 
         return value;
     }
+
+    private static bool IsNaN<T>(T candidate) =>
+        (candidate is double doubleValue && double.IsNaN(doubleValue)) ||
+        (candidate is float floatValue && float.IsNaN(floatValue));
 }
