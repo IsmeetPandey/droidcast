@@ -5,6 +5,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Data;
 using System.Windows.Input;
+using System.Windows.Media;
 using System.Windows.Threading;
 using DroidCast.Core.Devices;
 using DroidCast.Core.Diagnostics;
@@ -33,6 +34,7 @@ public partial class MainWindow : Window
     private readonly LatestFrameMailbox _mailbox;
     private readonly D3D11VideoPipeline _pipeline;
     private readonly DeviceLifecycleStateMachine _lifecycle;
+    private readonly object _lifecycleLock = new();
     private readonly SemaphoreSlim _sessionGate = new(1, 1);
     private readonly ICollectionView _packagesView;
 
@@ -41,8 +43,13 @@ public partial class MainWindow : Window
     private string? _activeSessionSerial;
     private Task? _renderTask;
     private Task? _deviceTrackerTask;
+    private Task? _reconnectTask;
     private DispatcherTimer? _diagTimer;
     private bool _pipelineInitialized;
+    private string? _pipelineUnavailableStatus;
+    private bool _isWirelessActionRunning;
+    private bool _isPackageActionRunning;
+    private int _closed;
     private WindowState _preFullscreenWindowState = WindowState.Normal;
     private WindowStyle _preFullscreenWindowStyle = WindowStyle.SingleBorderWindow;
 
@@ -72,11 +79,13 @@ public partial class MainWindow : Window
 
         _viewModel.PropertyChanged += OnViewModelPropertyChanged;
         VideoHost.Resized += OnVideoHostResized;
+        VideoHost.Clicked += OnVideoHostClicked;
 
         Loaded += OnWindowLoaded;
         Closed += OnWindowClosed;
         LocationChanged += (_, _) => SyncDiagnosticsPopup();
         SizeChanged += (_, _) => SyncDiagnosticsPopup();
+        VideoViewport.SizeChanged += (_, _) => SyncDiagnosticsPopup();
         StateChanged += (_, _) => SyncDiagnosticsPopup();
         Activated += (_, _) => SyncDiagnosticsPopup();
         Deactivated += (_, _) => SyncDiagnosticsPopup();
@@ -92,6 +101,11 @@ public partial class MainWindow : Window
         {
             ApplyFullscreenWindowChrome(_viewModel.IsFullscreen);
         }
+        else if (e.PropertyName == nameof(MainViewModel.ActiveSerial) &&
+                 string.IsNullOrEmpty(_viewModel.ActiveSerial))
+        {
+            _viewModel.Packages.Clear();
+        }
     }
 
     private void OnWindowLoaded(object sender, RoutedEventArgs e)
@@ -100,10 +114,17 @@ public partial class MainWindow : Window
 
         try
         {
-            int initialWidth = Math.Max(1, (int)Math.Ceiling(VideoHost.ActualWidth));
-            int initialHeight = Math.Max(1, (int)Math.Ceiling(VideoHost.ActualHeight));
+            if (VideoHost.Handle == nint.Zero)
+            {
+                throw new InvalidOperationException("Video host HWND was not created.");
+            }
+
+            DpiScale dpi = VisualTreeHelper.GetDpi(this);
+            int initialWidth = Math.Max(1, (int)Math.Ceiling(VideoHost.ActualWidth * dpi.DpiScaleX));
+            int initialHeight = Math.Max(1, (int)Math.Ceiling(VideoHost.ActualHeight * dpi.DpiScaleY));
             _pipeline.Initialize(VideoHost.Handle, initialWidth, initialHeight);
             _pipelineInitialized = true;
+            _pipelineUnavailableStatus = null;
 
             _renderTask = Task.Factory.StartNew(
                 () => RunRenderLoop(_appCts.Token),
@@ -113,8 +134,9 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            _viewModel.StatusText =
+            _pipelineUnavailableStatus =
                 $"Video pipeline unavailable: {ex.Message} (run scripts/fetch-native-deps.ps1)";
+            _viewModel.StatusText = _pipelineUnavailableStatus;
         }
 
         _diagTimer = new DispatcherTimer(DispatcherPriority.Background, Dispatcher)
@@ -130,75 +152,125 @@ public partial class MainWindow : Window
 
     private void OnWindowClosed(object? sender, EventArgs e)
     {
+        if (Interlocked.Exchange(ref _closed, 1) != 0)
+        {
+            return;
+        }
+
         _pipelineInitialized = false;
         _diagTimer?.Stop();
         DiagnosticsPopup.IsOpen = false;
 
         _appCts?.Cancel();
 
-        ScrcpySessionHost? host = Interlocked.Exchange(ref _sessionHost, null);
-        if (host is not null)
+        var activeTasks = new List<Task>(3);
+        if (_renderTask is not null)
         {
-            try
-            {
-                Task.Run(async () => await host.DisposeAsync().ConfigureAwait(false))
-                    .Wait(TimeSpan.FromSeconds(2));
-            }
-            catch (Exception ex) when (ex is AggregateException or OperationCanceledException or ObjectDisposedException)
-            {
-                // Best-effort bounded teardown on window close.
-            }
+            activeTasks.Add(_renderTask);
         }
 
-        WaitBounded(_renderTask);
-        WaitBounded(_deviceTrackerTask);
+        if (_deviceTrackerTask is not null)
+        {
+            activeTasks.Add(_deviceTrackerTask);
+        }
 
-        _pipeline.Dispose();
-        _deviceStore.Dispose();
-        _historyStore.Dispose();
-        _sessionGate.Dispose();
-        _appCts?.Dispose();
-        _appCts = null;
+        Task? reconnectTask = Volatile.Read(ref _reconnectTask);
+        if (reconnectTask is not null)
+        {
+            activeTasks.Add(reconnectTask);
+        }
+
+        _ = Task.WhenAll(activeTasks).ContinueWith(
+            async completed =>
+            {
+                _ = completed.Exception;
+
+                ScrcpySessionHost? host = Interlocked.Exchange(ref _sessionHost, null);
+                if (host is not null)
+                {
+                    try
+                    {
+                        await host.DisposeAsync().ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException)
+                    {
+                        // Best-effort teardown on window close.
+                    }
+                }
+
+                _pipeline.Dispose();
+                _deviceStore.Dispose();
+                _historyStore.Dispose();
+                _sessionGate.Dispose();
+                Interlocked.Exchange(ref _appCts, null)?.Dispose();
+            },
+            CancellationToken.None,
+            TaskContinuationOptions.None,
+            TaskScheduler.Default).Unwrap();
     }
 
-    private static void WaitBounded(Task? task)
+    private void OnVideoHostResized(int width, int height)
     {
-        if (task is null)
+        if (!_pipelineInitialized)
         {
             return;
         }
 
         try
         {
-            task.Wait(TimeSpan.FromSeconds(1));
+            _pipeline.Resize(width, height);
         }
-        catch (Exception ex) when (ex is AggregateException or OperationCanceledException)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            // Expected during cancellation teardown.
+            _viewModel.StatusText = $"Video resize failed: {ex.Message}";
         }
     }
 
-    private void OnVideoHostResized(int width, int height)
+    private void OnVideoHostClicked()
     {
-        if (_pipelineInitialized)
-        {
-            _pipeline.Resize(width, height);
-        }
+        Keyboard.ClearFocus();
+        Focus();
     }
 
     private void RunRenderLoop(CancellationToken ct)
     {
         byte[] frameBuffer = new byte[ScrcpyFrameParser.MaxFrameBytes];
+        bool renderErrorSurfaced = false;
 
         while (!ct.IsCancellationRequested)
         {
             if (_mailbox.TryTakeLatest(frameBuffer, out ScrcpyPacketMeta meta, out int length, out double socketReadMs))
             {
-                _pipeline.DecodeAndPresent(
-                    frameBuffer.AsSpan(0, length),
-                    meta,
-                    socketReadMs,
-                    _mailbox.DroppedOverwriteCount);
+                try
+                {
+                    _pipeline.DecodeAndPresent(
+                        frameBuffer.AsSpan(0, length),
+                        meta,
+                        socketReadMs,
+                        _mailbox.DroppedOverwriteCount);
+                    renderErrorSurfaced = false;
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    break;
+                }
+                catch (ObjectDisposedException) when (ct.IsCancellationRequested)
+                {
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    if (!renderErrorSurfaced)
+                    {
+                        renderErrorSurfaced = true;
+                        _ = UpdateUiAsync(() =>
+                        {
+                            _viewModel.StatusText = $"Video render error: {ex.Message}";
+                        });
+                    }
+
+                    Thread.Sleep(10);
+                }
             }
             else
             {
@@ -255,7 +327,7 @@ public partial class MainWindow : Window
 
                         if (!hasUsbDevice)
                         {
-                            _ = TryAutoReconnectLastWirelessAsync(ct);
+                            Volatile.Write(ref _reconnectTask, TryAutoReconnectLastWirelessAsync(ct));
                         }
                     }
 
@@ -339,46 +411,50 @@ public partial class MainWindow : Window
         TransitionResult<DeviceConnectionState>? transition = null;
         string? targetSerial = null;
 
-        if (!string.IsNullOrEmpty(onlineWireless.Serial) &&
-            (_lifecycle.CurrentState is DeviceConnectionState.WirelessConnecting or DeviceConnectionState.WirelessPairing or DeviceConnectionState.WirelessConnected ||
-             string.IsNullOrEmpty(onlineUsb.Serial)))
+        lock (_lifecycleLock)
         {
-            targetSerial = onlineWireless.Serial;
-            if (!string.Equals(_activeSessionSerial, targetSerial, StringComparison.Ordinal) ||
-                _lifecycle.CurrentState != DeviceConnectionState.WirelessConnected)
+            if (!string.IsNullOrEmpty(onlineWireless.Serial) &&
+                (_lifecycle.CurrentState is DeviceConnectionState.WirelessConnecting or DeviceConnectionState.WirelessPairing or DeviceConnectionState.WirelessConnected ||
+                 string.IsNullOrEmpty(onlineUsb.Serial)))
             {
-                transition = _lifecycle.Apply(new DeviceEvent.WirelessConnected(targetSerial));
+                targetSerial = onlineWireless.Serial;
+                if (!string.Equals(_activeSessionSerial, targetSerial, StringComparison.Ordinal) ||
+                    _lifecycle.CurrentState != DeviceConnectionState.WirelessConnected)
+                {
+                    transition = _lifecycle.Apply(new DeviceEvent.WirelessConnected(targetSerial));
+                }
             }
-        }
-        else if (!string.IsNullOrEmpty(onlineUsb.Serial))
-        {
-            targetSerial = onlineUsb.Serial;
-            bool keepPendingWirelessHandoff =
-                _lifecycle.CurrentState == DeviceConnectionState.WirelessConnecting &&
-                string.Equals(_activeSessionSerial, targetSerial, StringComparison.Ordinal);
+            else if (!string.IsNullOrEmpty(onlineUsb.Serial))
+            {
+                targetSerial = onlineUsb.Serial;
+                bool keepPendingWirelessHandoff =
+                    _lifecycle.CurrentState is DeviceConnectionState.WirelessConnecting or DeviceConnectionState.WirelessPairing &&
+                    (_activeSessionSerial is null ||
+                     string.Equals(_activeSessionSerial, targetSerial, StringComparison.Ordinal));
 
-            if (!keepPendingWirelessHandoff &&
-                (!string.Equals(_activeSessionSerial, targetSerial, StringComparison.Ordinal) ||
-                 _lifecycle.CurrentState != DeviceConnectionState.UsbConnected))
-            {
-                transition = _lifecycle.Apply(new DeviceEvent.UsbAttached(targetSerial, Authorized: true));
+                if (!keepPendingWirelessHandoff &&
+                    (!string.Equals(_activeSessionSerial, targetSerial, StringComparison.Ordinal) ||
+                     _lifecycle.CurrentState != DeviceConnectionState.UsbConnected))
+                {
+                    transition = _lifecycle.Apply(new DeviceEvent.UsbAttached(targetSerial, Authorized: true));
+                }
             }
-        }
-        else if (!string.IsNullOrEmpty(unauthorizedUsb.Serial))
-        {
-            if (_lifecycle.CurrentState != DeviceConnectionState.Unauthorized)
+            else if (!string.IsNullOrEmpty(unauthorizedUsb.Serial))
             {
-                transition = _lifecycle.Apply(new DeviceEvent.UsbAttached(unauthorizedUsb.Serial, Authorized: false));
+                if (_lifecycle.CurrentState != DeviceConnectionState.Unauthorized)
+                {
+                    transition = _lifecycle.Apply(new DeviceEvent.UsbAttached(unauthorizedUsb.Serial, Authorized: false));
+                }
             }
-        }
-        else if (_lifecycle.CurrentState is DeviceConnectionState.UsbConnected or DeviceConnectionState.Unauthorized)
-        {
-            string detachedSerial = _activeSessionSerial ?? _lifecycle.ActiveSerial ?? string.Empty;
-            transition = _lifecycle.Apply(new DeviceEvent.UsbDetached(detachedSerial));
-        }
-        else if (_lifecycle.CurrentState == DeviceConnectionState.WirelessConnected)
-        {
-            transition = _lifecycle.Apply(new DeviceEvent.WirelessDisconnected("Device disconnected"));
+            else if (_lifecycle.CurrentState is DeviceConnectionState.UsbConnected or DeviceConnectionState.Unauthorized)
+            {
+                string detachedSerial = _activeSessionSerial ?? _lifecycle.ActiveSerial ?? string.Empty;
+                transition = _lifecycle.Apply(new DeviceEvent.UsbDetached(detachedSerial));
+            }
+            else if (_lifecycle.CurrentState == DeviceConnectionState.WirelessConnected)
+            {
+                transition = _lifecycle.Apply(new DeviceEvent.WirelessDisconnected("Device disconnected"));
+            }
         }
 
         if (transition is null)
@@ -389,7 +465,14 @@ public partial class MainWindow : Window
         TransitionResult<DeviceConnectionState> result = transition.Value;
         await UpdateUiAsync(() =>
         {
-            _viewModel.StatusText = result.StatusMessage;
+            if (_pipelineInitialized || result.Action != DeviceAction.StartMirroring)
+            {
+                _viewModel.StatusText = result.StatusMessage;
+            }
+            else if (_pipelineUnavailableStatus is not null)
+            {
+                _viewModel.StatusText = _pipelineUnavailableStatus;
+            }
         }).ConfigureAwait(false);
 
         if (result.Action == DeviceAction.StartMirroring && !string.IsNullOrEmpty(targetSerial))
@@ -407,6 +490,14 @@ public partial class MainWindow : Window
         await _sessionGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
+            lock (_lifecycleLock)
+            {
+                if (string.Equals(_activeSessionSerial, serial, StringComparison.Ordinal) && _sessionHost is not null)
+                {
+                    return;
+                }
+            }
+
             await StopMirroringSessionUnlockedAsync().ConfigureAwait(false);
 
             string serverPath = ResolveScrcpyServerPath();
@@ -425,8 +516,12 @@ public partial class MainWindow : Window
             try
             {
                 await host.StartAsync(serial, serverPath, DefaultScrcpyPort, ct: ct).ConfigureAwait(false);
+                ct.ThrowIfCancellationRequested();
                 _sessionHost = host;
-                _activeSessionSerial = serial;
+                lock (_lifecycleLock)
+                {
+                    _activeSessionSerial = serial;
+                }
 
                 if (TrySplitHostPort(serial, out string ip, out int port))
                 {
@@ -439,14 +534,30 @@ public partial class MainWindow : Window
                 {
                     _viewModel.ActiveSerial = serial;
                     _viewModel.IsPhoneScreenOff = false;
-                    string label = string.IsNullOrWhiteSpace(host.DeviceName) ? serial : $"{host.DeviceName} ({serial})";
-                    _viewModel.StatusText = $"Mirroring {label}";
+                    if (_pipelineInitialized)
+                    {
+                        string label = string.IsNullOrWhiteSpace(host.DeviceName) ? serial : $"{host.DeviceName} ({serial})";
+                        _viewModel.StatusText = $"Mirroring {label}";
+                    }
+                    else if (_pipelineUnavailableStatus is not null)
+                    {
+                        _viewModel.StatusText = _pipelineUnavailableStatus;
+                    }
                 }).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                await host.DisposeAsync().ConfigureAwait(false);
+                throw;
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 await host.DisposeAsync().ConfigureAwait(false);
-                _activeSessionSerial = null;
+                lock (_lifecycleLock)
+                {
+                    _activeSessionSerial = null;
+                }
+
                 await UpdateUiAsync(() =>
                 {
                     _viewModel.ActiveSerial = serial;
@@ -476,7 +587,10 @@ public partial class MainWindow : Window
     private async Task StopMirroringSessionUnlockedAsync()
     {
         ScrcpySessionHost? existing = Interlocked.Exchange(ref _sessionHost, null);
-        _activeSessionSerial = null;
+        lock (_lifecycleLock)
+        {
+            _activeSessionSerial = null;
+        }
 
         if (existing is not null)
         {
@@ -487,6 +601,7 @@ public partial class MainWindow : Window
         {
             _viewModel.ActiveSerial = null;
             _viewModel.IsPhoneScreenOff = false;
+            _viewModel.Packages.Clear();
         }).ConfigureAwait(false);
     }
 
@@ -555,6 +670,11 @@ public partial class MainWindow : Window
 
     private async void OnGoWirelessClick(object sender, RoutedEventArgs e)
     {
+        if (_isWirelessActionRunning)
+        {
+            return;
+        }
+
         string? serial = _viewModel.ActiveSerial;
         if (string.IsNullOrWhiteSpace(serial) || IsWirelessSerial(serial))
         {
@@ -564,6 +684,7 @@ public partial class MainWindow : Window
             return;
         }
 
+        _isWirelessActionRunning = true;
         CancellationToken ct = _appCts?.Token ?? CancellationToken.None;
         try
         {
@@ -574,14 +695,22 @@ public partial class MainWindow : Window
                 return;
             }
 
-            TransitionResult<DeviceConnectionState> handoff =
-                _lifecycle.Apply(new DeviceEvent.WirelessHandoffRequested(ip, DefaultWirelessPort));
+            TransitionResult<DeviceConnectionState> handoff;
+            lock (_lifecycleLock)
+            {
+                handoff = _lifecycle.Apply(new DeviceEvent.WirelessHandoffRequested(ip, DefaultWirelessPort));
+            }
+
             _viewModel.StatusText = handoff.StatusMessage;
 
             AdbCommandResult tcpipResult = await _adb.EnableTcpIpAsync(serial, DefaultWirelessPort, ct).ConfigureAwait(true);
             if (tcpipResult.ExitCode != 0)
             {
-                _lifecycle.Apply(new DeviceEvent.WirelessDisconnected(tcpipResult.StdErr));
+                lock (_lifecycleLock)
+                {
+                    _lifecycle.Apply(new DeviceEvent.WirelessDisconnected(tcpipResult.StdErr));
+                }
+
                 _viewModel.StatusText = $"Failed to enable TCP/IP mode: {tcpipResult.StdErr.Trim()}";
                 return;
             }
@@ -594,12 +723,17 @@ public partial class MainWindow : Window
                 connectResult.StdOut.Contains("unable", StringComparison.OrdinalIgnoreCase) ||
                 connectResult.StdOut.Contains("failed", StringComparison.OrdinalIgnoreCase))
             {
-                _lifecycle.Apply(new DeviceEvent.WirelessDisconnected(connectResult.StdOut));
+                lock (_lifecycleLock)
+                {
+                    _lifecycle.Apply(new DeviceEvent.WirelessDisconnected(connectResult.StdOut));
+                }
+
                 _viewModel.StatusText = $"Wireless connect failed: {FormatCommandOutput(connectResult)}";
                 return;
             }
 
-            string model = string.IsNullOrWhiteSpace(_sessionHost?.DeviceName) ? serial : _sessionHost.DeviceName;
+            ScrcpySessionHost? host = _sessionHost;
+            string model = string.IsNullOrWhiteSpace(host?.DeviceName) ? serial : host.DeviceName;
             await _deviceStore.UpsertAsync(new SavedDeviceRecord(serial, model, ip, DefaultWirelessPort), ct)
                 .ConfigureAwait(true);
 
@@ -613,6 +747,10 @@ public partial class MainWindow : Window
         {
             _viewModel.StatusText = $"Wireless handoff failed: {ex.Message}";
         }
+        finally
+        {
+            _isWirelessActionRunning = false;
+        }
     }
 
     private async void OnTogglePhoneScreenClick(object sender, RoutedEventArgs e) =>
@@ -623,14 +761,16 @@ public partial class MainWindow : Window
 
     private async Task TogglePhoneScreenPowerAsync()
     {
-        _viewModel.TogglePhoneScreenOff();
-        bool screenOn = !_viewModel.IsPhoneScreenOff;
-
         ScrcpySessionHost? host = _sessionHost;
         if (host is null)
         {
+            _viewModel.StatusText = "Connect a mirroring session before toggling phone screen power.";
             return;
         }
+
+        bool previousState = _viewModel.IsPhoneScreenOff;
+        _viewModel.TogglePhoneScreenOff();
+        bool screenOn = !_viewModel.IsPhoneScreenOff;
 
         try
         {
@@ -639,16 +779,22 @@ public partial class MainWindow : Window
         }
         catch (OperationCanceledException)
         {
-            // Ignore cancellation on teardown.
+            _viewModel.IsPhoneScreenOff = previousState;
         }
         catch (Exception ex)
         {
+            _viewModel.IsPhoneScreenOff = previousState;
             _viewModel.StatusText = $"Screen power command failed: {ex.Message}";
         }
     }
 
     private async void OnPairAndConnectClick(object sender, RoutedEventArgs e)
     {
+        if (_isWirelessActionRunning)
+        {
+            return;
+        }
+
         string pairEndpoint = PairEndpointBox.Text.Trim();
         string pairingCode = PairingCodeBox.Text.Trim();
         string connectEndpoint = ConnectEndpointBox.Text.Trim();
@@ -664,11 +810,16 @@ public partial class MainWindow : Window
             connectEndpoint = pairEndpoint;
         }
 
+        _isWirelessActionRunning = true;
         CancellationToken ct = _appCts?.Token ?? CancellationToken.None;
         try
         {
-            TransitionResult<DeviceConnectionState> pairingState =
-                _lifecycle.Apply(new DeviceEvent.PairRequested(pairEndpoint, pairingCode));
+            TransitionResult<DeviceConnectionState> pairingState;
+            lock (_lifecycleLock)
+            {
+                pairingState = _lifecycle.Apply(new DeviceEvent.PairRequested(pairEndpoint, pairingCode));
+            }
+
             _viewModel.StatusText = pairingState.StatusMessage;
 
             AdbCommandResult pairResult = await _adb.PairAsync(pairEndpoint, pairingCode, ct).ConfigureAwait(true);
@@ -677,13 +828,22 @@ public partial class MainWindow : Window
             if (pairResult.ExitCode != 0 ||
                 pairResult.StdOut.Contains("Failed", StringComparison.OrdinalIgnoreCase))
             {
-                TransitionResult<DeviceConnectionState> failed =
-                    _lifecycle.Apply(new DeviceEvent.PairFailed(FormatCommandOutput(pairResult)));
+                TransitionResult<DeviceConnectionState> failed;
+                lock (_lifecycleLock)
+                {
+                    failed = _lifecycle.Apply(new DeviceEvent.PairFailed(FormatCommandOutput(pairResult)));
+                }
+
                 _viewModel.StatusText = failed.StatusMessage;
                 return;
             }
 
-            TransitionResult<DeviceConnectionState> paired = _lifecycle.Apply(new DeviceEvent.PairSucceeded());
+            TransitionResult<DeviceConnectionState> paired;
+            lock (_lifecycleLock)
+            {
+                paired = _lifecycle.Apply(new DeviceEvent.PairSucceeded());
+            }
+
             _viewModel.StatusText = paired.StatusMessage;
 
             AdbCommandResult connectResult = await _adb.ConnectAsync(connectEndpoint, ct).ConfigureAwait(true);
@@ -693,8 +853,12 @@ public partial class MainWindow : Window
                 connectResult.StdOut.Contains("unable", StringComparison.OrdinalIgnoreCase) ||
                 connectResult.StdOut.Contains("failed", StringComparison.OrdinalIgnoreCase))
             {
-                TransitionResult<DeviceConnectionState> disconnected =
-                    _lifecycle.Apply(new DeviceEvent.WirelessDisconnected(FormatCommandOutput(connectResult)));
+                TransitionResult<DeviceConnectionState> disconnected;
+                lock (_lifecycleLock)
+                {
+                    disconnected = _lifecycle.Apply(new DeviceEvent.WirelessDisconnected(FormatCommandOutput(connectResult)));
+                }
+
                 _viewModel.StatusText = disconnected.StatusMessage;
                 return;
             }
@@ -705,8 +869,12 @@ public partial class MainWindow : Window
                     .ConfigureAwait(true);
             }
 
-            TransitionResult<DeviceConnectionState> connected =
-                _lifecycle.Apply(new DeviceEvent.WirelessConnected(connectEndpoint));
+            TransitionResult<DeviceConnectionState> connected;
+            lock (_lifecycleLock)
+            {
+                connected = _lifecycle.Apply(new DeviceEvent.WirelessConnected(connectEndpoint));
+            }
+
             _viewModel.StatusText = connected.StatusMessage;
 
             if (connected.Action == DeviceAction.StartMirroring)
@@ -722,6 +890,10 @@ public partial class MainWindow : Window
         {
             _viewModel.StatusText = $"Pair/connect failed: {ex.Message}";
             ShellOutputBox.Text = ex.Message;
+        }
+        finally
+        {
+            _isWirelessActionRunning = false;
         }
     }
 
@@ -778,6 +950,11 @@ public partial class MainWindow : Window
 
     private async Task LoadUserZeroPackagesAsync()
     {
+        if (_isPackageActionRunning)
+        {
+            return;
+        }
+
         string? serial = _viewModel.ActiveSerial;
         if (string.IsNullOrWhiteSpace(serial))
         {
@@ -785,6 +962,7 @@ public partial class MainWindow : Window
             return;
         }
 
+        _isPackageActionRunning = true;
         try
         {
             IReadOnlyList<string> packages = await _debloatService
@@ -808,10 +986,19 @@ public partial class MainWindow : Window
         {
             ShellOutputBox.Text = $"Failed to load packages: {ex.Message}";
         }
+        finally
+        {
+            _isPackageActionRunning = false;
+        }
     }
 
     private async void OnSafeUninstallClick(object sender, RoutedEventArgs e)
     {
+        if (_isPackageActionRunning)
+        {
+            return;
+        }
+
         string? serial = _viewModel.ActiveSerial;
         string packageName = GetSelectedPackageName();
         if (string.IsNullOrWhiteSpace(serial) || string.IsNullOrWhiteSpace(packageName))
@@ -820,6 +1007,7 @@ public partial class MainWindow : Window
             return;
         }
 
+        _isPackageActionRunning = true;
         try
         {
             DebloatActionResult result = await _debloatService
@@ -842,10 +1030,19 @@ public partial class MainWindow : Window
         {
             ShellOutputBox.Text = $"Safe uninstall failed: {ex.Message}";
         }
+        finally
+        {
+            _isPackageActionRunning = false;
+        }
     }
 
     private async void OnRestorePackageClick(object sender, RoutedEventArgs e)
     {
+        if (_isPackageActionRunning)
+        {
+            return;
+        }
+
         string? serial = _viewModel.ActiveSerial;
         string packageName = GetSelectedPackageName();
         if (string.IsNullOrWhiteSpace(serial) || string.IsNullOrWhiteSpace(packageName))
@@ -854,6 +1051,7 @@ public partial class MainWindow : Window
             return;
         }
 
+        _isPackageActionRunning = true;
         try
         {
             DebloatActionResult result = await _debloatService
@@ -875,6 +1073,10 @@ public partial class MainWindow : Window
         catch (Exception ex)
         {
             ShellOutputBox.Text = $"Restore failed: {ex.Message}";
+        }
+        finally
+        {
+            _isPackageActionRunning = false;
         }
     }
 
@@ -912,8 +1114,42 @@ public partial class MainWindow : Window
         return PackageListBox.SelectedItem as string ?? string.Empty;
     }
 
-    private Task UpdateUiAsync(Action action) =>
-        Dispatcher.InvokeAsync(action).Task;
+    private Task UpdateUiAsync(Action action)
+    {
+        if (Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished)
+        {
+            return Task.CompletedTask;
+        }
+
+        CancellationToken token;
+        try
+        {
+            token = _appCts?.Token ?? CancellationToken.None;
+        }
+        catch (ObjectDisposedException)
+        {
+            return Task.CompletedTask;
+        }
+
+        if (token.IsCancellationRequested)
+        {
+            return Task.CompletedTask;
+        }
+
+        return UpdateUiCoreAsync(action, token);
+    }
+
+    private async Task UpdateUiCoreAsync(Action action, CancellationToken token)
+    {
+        try
+        {
+            await Dispatcher.InvokeAsync(action, DispatcherPriority.Normal, token).Task.ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            // Window is shutting down.
+        }
+    }
 
     private static bool IsWirelessSerial(string serial) =>
         serial.Contains(':', StringComparison.Ordinal);

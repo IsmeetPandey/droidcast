@@ -15,6 +15,7 @@ public sealed class VideoHwndHost : HwndHost
     private const int WsClipSiblings = 0x04000000;
     private const int WsClipChildren = 0x02000000;
     private const int WmSize = 0x0005;
+    private const int WmLButtonDown = 0x0201;
 
     private nint _hwnd;
 
@@ -22,6 +23,11 @@ public sealed class VideoHwndHost : HwndHost
     /// Raised whenever the hosted Win32 child window receives a non-zero <c>WM_SIZE</c> event.
     /// </summary>
     public event Action<int, int>? Resized;
+
+    /// <summary>
+    /// Raised whenever the user left-clicks the hosted Win32 video surface.
+    /// </summary>
+    public event Action? Clicked;
 
     protected override HandleRef BuildWindowCore(HandleRef hwndParent)
     {
@@ -72,6 +78,10 @@ public sealed class VideoHwndHost : HwndHost
             {
                 Resized?.Invoke(width, height);
             }
+        }
+        else if (msg == WmLButtonDown)
+        {
+            Clicked?.Invoke();
         }
 
         return base.WndProc(hwnd, msg, wParam, lParam, ref handled);
