@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Windows;
@@ -35,6 +36,7 @@ public partial class MainWindow : Window
     private readonly OrderedPacketQueue _packetQueue;
     private readonly D3D11VideoPipeline _pipeline;
     private readonly DeviceLifecycleStateMachine _lifecycle;
+    private readonly FramePacingPredictor _pacingPredictor = new();
     private readonly object _lifecycleLock = new();
     private readonly SemaphoreSlim _sessionGate = new(1, 1);
     private readonly ICollectionView _packagesView;
@@ -170,6 +172,21 @@ public partial class MainWindow : Window
                               !_viewModel.IsDrawerOpen &&
                               Environment.TickCount64 - VideoHost.LastMouseActivityTick >= 2000;
             VideoHost.SetCursorHidden(shouldHide);
+
+            // Proactive stall prediction: with 16.6ms frame-repeat enabled, >2.5s silence indicates a dead socket.
+            ScrcpySessionHost? host = _sessionHost;
+            string? serial;
+            lock (_lifecycleLock)
+            {
+                serial = _activeSessionSerial;
+            }
+            if (host is not null &&
+                !string.IsNullOrEmpty(serial) &&
+                host.State == DroidCast.Core.Streaming.StreamState.Live &&
+                host.SecondsSinceLastPacket > 2.5)
+            {
+                _ = HandleSessionEndedAsync(serial, "Signal stall predicted");
+            }
         };
         _cursorIdleTimer.Start();
 
@@ -274,6 +291,7 @@ public partial class MainWindow : Window
         {
             if (_packetQueue.WaitTake(frameBuffer, out ScrcpyPacketMeta meta, out int length, out double socketReadMs, out bool hasMore, ct))
             {
+                _pacingPredictor.ObserveArrival(Stopwatch.GetTimestamp() * 1000.0 / Stopwatch.Frequency);
                 try
                 {
                     _pipeline.DecodeAndPresent(
@@ -316,7 +334,7 @@ public partial class MainWindow : Window
 
         _viewModel.DiagnosticsText = string.Create(
             CultureInfo.InvariantCulture,
-            $"FPS {snapshot.RenderFps:F1} (Cap {snapshot.CaptureFps:F1}) | Read {snapshot.SocketReadMs:F2} ms | Dec {snapshot.DecodeMs:F2} ms | Pres {snapshot.PresentMs:F2} ms | Drops {snapshot.MailboxDrops} | Err {snapshot.DecodeErrors} | Bottleneck {bottleneck}");
+            $"FPS {snapshot.RenderFps:F1} (Cap {snapshot.CaptureFps:F1}) | Read {snapshot.SocketReadMs:F2} ms | Dec {snapshot.DecodeMs:F2} ms | Jitter {_pacingPredictor.EstimatedJitterMs:F2} ms | Drops {snapshot.MailboxDrops} | Err {snapshot.DecodeErrors} | {bottleneck}");
     }
 
     private void SyncDiagnosticsPopup()

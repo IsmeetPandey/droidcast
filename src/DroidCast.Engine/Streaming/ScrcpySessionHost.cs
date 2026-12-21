@@ -42,6 +42,7 @@ public sealed class ScrcpySessionHost : IAsyncDisposable
     private string _serial = string.Empty;
     private int _localPort;
     private bool _forwardCreated;
+    private long _lastPacketTimestamp;
     private int _disposed;
 
     public ScrcpySessionHost(IAdbClient adb, LatestFrameMailbox mailbox)
@@ -70,6 +71,15 @@ public sealed class ScrcpySessionHost : IAsyncDisposable
     public ScrcpyVideoStreamHeader VideoMeta { get; private set; }
     public string DeviceName { get; private set; } = string.Empty;
     public event Action<string>? SessionEnded;
+
+    public double SecondsSinceLastPacket
+    {
+        get
+        {
+            long last = Volatile.Read(ref _lastPacketTimestamp);
+            return last == 0 ? 0.0 : Stopwatch.GetElapsedTime(last).TotalSeconds;
+        }
+    }
 
     /// <summary>
     /// Pushes <c>scrcpy-server</c> if needed, forwards TCP port <paramref name="localPort"/>, starts the server,
@@ -364,7 +374,9 @@ public sealed class ScrcpySessionHost : IAsyncDisposable
                 }
 
                 await stream.ReadExactlyAsync(frameBuf.AsMemory(0, meta.PacketSize), ct).ConfigureAwait(false);
-                double readMs = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+                long nowTicks = Stopwatch.GetTimestamp();
+                Volatile.Write(ref _lastPacketTimestamp, nowTicks);
+                double readMs = Stopwatch.GetElapsedTime(t0, nowTicks).TotalMilliseconds;
 
                 ReadOnlySpan<byte> payload = frameBuf.AsSpan(0, meta.PacketSize);
                 if (_packetQueue is not null)
