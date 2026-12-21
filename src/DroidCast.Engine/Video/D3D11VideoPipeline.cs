@@ -569,8 +569,7 @@ public sealed unsafe class D3D11VideoPipeline : IDisposable
             _vpStreams[0] = default;
         }
 
-        PresentFlags presentFlags = _allowTearing ? PresentFlags.AllowTearing : PresentFlags.None;
-        SharpGen.Runtime.Result res = _swapChain!.Present(0, presentFlags);
+        SharpGen.Runtime.Result res = _swapChain!.Present(1, PresentFlags.None);
         if (res == D3D11ResultCode.DeviceRemoved || res == D3D11ResultCode.DeviceReset)
         {
             throw new InvalidOperationException("D3D11 device lost; reinitialization required.");
