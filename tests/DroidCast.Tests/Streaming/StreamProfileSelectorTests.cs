@@ -31,7 +31,7 @@ public sealed class StreamProfileSelectorTests
 
         Assert.Equal(1280, wired.MaxSize);
         Assert.Equal(90, wired.MaxFps);
-        Assert.Equal(8_000_000, wired.BitRate);
+        Assert.Equal(6_000_000, wired.BitRate);
 
         var wireless = StreamProfileSelector.Select(
             boardPlatform: "lahaina",
@@ -40,6 +40,6 @@ public sealed class StreamProfileSelectorTests
             isWireless: true);
 
         Assert.Equal(1280, wireless.MaxSize);
-        Assert.Equal(5_000_000, wireless.BitRate);
+        Assert.Equal(4_000_000, wireless.BitRate);
     }
 }

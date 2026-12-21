@@ -73,7 +73,7 @@ public partial class MainWindow : Window
         _deviceStore = new DeviceStore();
         _historyStore = new DebloatHistoryStore();
         _debloatService = new DebloatService(_adb, _historyStore);
-        _packetQueue = new OrderedPacketQueue(capacity: 64);
+        _packetQueue = new OrderedPacketQueue(capacity: 12);
         _pipeline = new D3D11VideoPipeline();
         _lifecycle = new DeviceLifecycleStateMachine();
 
@@ -828,11 +828,11 @@ public partial class MainWindow : Window
             }
             WindowStyle = WindowStyle.None;
             WindowState = WindowState.Maximized;
-            _pipeline.SetStretchToFill(true);
+            _pipeline.SetAspectFill(true);
         }
         else
         {
-            _pipeline.SetStretchToFill(false);
+            _pipeline.SetAspectFill(false);
             WindowStyle = _preFullscreenWindowStyle;
             WindowState = _preFullscreenWindowState;
         }

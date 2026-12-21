@@ -79,6 +79,25 @@ public sealed class OrderedPacketQueue : IDisposable
                 return;
             }
 
+            // Snap latency back to zero when a fresh IDR keyframe arrives and backlog > 2 frames.
+            if (meta.IsKeyFrame && !meta.IsConfigPacket && _queue.Count > 2)
+            {
+                int keep = _queue.Count;
+                for (int i = 0; i < keep; i++)
+                {
+                    QueuedPacket existing = _queue.Dequeue();
+                    if (existing.Meta.IsConfigPacket)
+                    {
+                        _queue.Enqueue(existing);
+                    }
+                    else
+                    {
+                        ArrayPool<byte>.Shared.Return(existing.RentedBuffer);
+                        Interlocked.Increment(ref _droppedPackets);
+                    }
+                }
+            }
+
             // Only drop if decoder falls behind by full capacity; preserve config packets.
             if (_queue.Count >= _capacity)
             {
@@ -86,12 +105,9 @@ public sealed class OrderedPacketQueue : IDisposable
                 ArrayPool<byte>.Shared.Return(dropped.RentedBuffer);
                 Interlocked.Increment(ref _droppedPackets);
             }
-            else
-            {
-                signaled = true;
-            }
 
             _queue.Enqueue(new QueuedPacket(rented, payload.Length, meta, socketReadMs));
+            signaled = true;
         }
 
         if (signaled)

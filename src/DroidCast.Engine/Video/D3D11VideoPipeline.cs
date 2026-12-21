@@ -52,7 +52,7 @@ public sealed unsafe class D3D11VideoPipeline : IDisposable
     private double _smoothedRenderFps = 60.0;
     private double _smoothedCaptureFps = 60.0;
     private uint _activeCodecId = ScrcpyFrameParser.CodecH264;
-    private bool _stretchToFill;
+    private bool _aspectFill;
     private FrameTimingSnapshot _lastSnapshot;
     private bool _disposed;
 
@@ -325,7 +325,7 @@ public sealed unsafe class D3D11VideoPipeline : IDisposable
             InputHeight = (uint)_vpInputHeight,
             OutputWidth = (uint)Math.Max(1, outputWidth),
             OutputHeight = (uint)Math.Max(1, outputHeight),
-            Usage = VideoUsage.OptimalQuality
+            Usage = VideoUsage.PlaybackNormal
         };
 
         _vpEnum = _videoDevice!.CreateVideoProcessorEnumerator(contentDesc);
@@ -348,18 +348,18 @@ public sealed unsafe class D3D11VideoPipeline : IDisposable
         _vpOutputView = _videoDevice.CreateVideoProcessorOutputView(backBuffer, _vpEnum, outDesc);
     }
 
-    public void SetStretchToFill(bool stretchToFill)
+    public void SetAspectFill(bool aspectFill)
     {
         lock (_sync)
         {
-            if (_stretchToFill == stretchToFill)
+            if (_aspectFill == aspectFill)
             {
                 return;
             }
 
-            _stretchToFill = stretchToFill;
+            _aspectFill = aspectFill;
+            _lastSrcWidth = 0;
             _lastDstWidth = 0;
-            _lastDstHeight = 0;
         }
     }
 
@@ -398,9 +398,8 @@ public sealed unsafe class D3D11VideoPipeline : IDisposable
         }
 
         VideoProcessorFilterCaps caps = _vpEnum.VideoProcessorCaps.FilterCaps;
-        ApplyFilterBoost(caps, VideoProcessorFilterCaps.Saturation, VideoProcessorFilter.Saturation, 0.24);
-        ApplyFilterBoost(caps, VideoProcessorFilterCaps.Contrast, VideoProcessorFilter.Contrast, 0.12);
-        ApplyFilterBoost(caps, VideoProcessorFilterCaps.EdgeEnhancement, VideoProcessorFilter.EdgeEnhancement, 0.28);
+        ApplyFilterBoost(caps, VideoProcessorFilterCaps.Saturation, VideoProcessorFilter.Saturation, 0.22);
+        ApplyFilterBoost(caps, VideoProcessorFilterCaps.Contrast, VideoProcessorFilter.Contrast, 0.10);
     }
 
     private void ApplyFilterBoost(
@@ -539,8 +538,10 @@ public sealed unsafe class D3D11VideoPipeline : IDisposable
         if (frameWidth != _lastSrcWidth || frameHeight != _lastSrcHeight ||
             _width != _lastDstWidth || _height != _lastDstHeight)
         {
-            var sourceRect = new RawRect(0, 0, frameWidth, frameHeight);
-            var destRect = _stretchToFill
+            var sourceRect = _aspectFill
+                ? ComputeAspectFillSourceRect(frameWidth, frameHeight, _width, _height)
+                : new RawRect(0, 0, frameWidth, frameHeight);
+            var destRect = _aspectFill
                 ? new RawRect(0, 0, _width, _height)
                 : ComputeAspectFitRect(frameWidth, frameHeight, _width, _height);
             var outputRect = new RawRect(0, 0, _width, _height);
@@ -576,6 +577,28 @@ public sealed unsafe class D3D11VideoPipeline : IDisposable
         {
             throw new InvalidOperationException("D3D11 device lost; reinitialization required.");
         }
+    }
+
+    public static RawRect ComputeAspectFillSourceRect(int srcWidth, int srcHeight, int dstWidth, int dstHeight)
+    {
+        if (srcWidth <= 0 || srcHeight <= 0 || dstWidth <= 0 || dstHeight <= 0)
+        {
+            return new RawRect(0, 0, Math.Max(1, srcWidth), Math.Max(1, srcHeight));
+        }
+
+        double srcAspect = (double)srcWidth / srcHeight;
+        double dstAspect = (double)dstWidth / dstHeight;
+
+        if (srcAspect > dstAspect)
+        {
+            int cropWidth = Math.Clamp((int)Math.Round(srcHeight * dstAspect), 1, srcWidth);
+            int left = (srcWidth - cropWidth) / 2;
+            return new RawRect(left, 0, left + cropWidth, srcHeight);
+        }
+
+        int cropHeight = Math.Clamp((int)Math.Round(srcWidth / dstAspect), 1, srcHeight);
+        int top = (srcHeight - cropHeight) / 2;
+        return new RawRect(0, top, srcWidth, top + cropHeight);
     }
 
     private static RawRect ComputeAspectFitRect(int srcWidth, int srcHeight, int dstWidth, int dstHeight)
