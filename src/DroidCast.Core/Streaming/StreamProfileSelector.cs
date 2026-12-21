@@ -25,16 +25,16 @@ public static class StreamProfileSelector
         if (isEntry)
         {
             return new StreamProfile(
-                MaxSize: 640,
-                MaxFps: 90,
-                BitRate: isWireless ? 2_000_000 : 3_000_000,
-                PreferredCodec: "h265");
+                MaxSize: 1280,
+                MaxFps: 60,
+                BitRate: isWireless ? 3_500_000 : 5_000_000,
+                PreferredCodec: "h264");
         }
 
         return new StreamProfile(
-            MaxSize: 896,
-            MaxFps: 90,
-            BitRate: isWireless ? 3_000_000 : 4_500_000,
-            PreferredCodec: "h265");
+            MaxSize: 1920,
+            MaxFps: 60,
+            BitRate: isWireless ? 5_000_000 : 8_000_000,
+            PreferredCodec: "h264");
     }
 }

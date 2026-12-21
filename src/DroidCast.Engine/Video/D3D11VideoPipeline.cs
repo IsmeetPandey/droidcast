@@ -540,7 +540,7 @@ public sealed unsafe class D3D11VideoPipeline : IDisposable
         {
             var sourceRect = new RawRect(0, 0, frameWidth, frameHeight);
             var destRect = _aspectFill
-                ? new RawRect(0, 0, _width, _height)
+                ? ComputeSmartFullscreenDestRect(frameWidth, frameHeight, _width, _height)
                 : ComputeAspectFitRect(frameWidth, frameHeight, _width, _height);
             var outputRect = new RawRect(0, 0, _width, _height);
 
@@ -569,11 +569,42 @@ public sealed unsafe class D3D11VideoPipeline : IDisposable
             _vpStreams[0] = default;
         }
 
-        SharpGen.Runtime.Result res = _swapChain!.Present(1, PresentFlags.None);
+        PresentFlags presentFlags = _allowTearing ? PresentFlags.AllowTearing : PresentFlags.None;
+        SharpGen.Runtime.Result res = _swapChain!.Present(0, presentFlags);
         if (res == D3D11ResultCode.DeviceRemoved || res == D3D11ResultCode.DeviceReset)
         {
             throw new InvalidOperationException("D3D11 device lost; reinitialization required.");
         }
+    }
+
+    public static RawRect ComputeSmartFullscreenDestRect(int srcWidth, int srcHeight, int dstWidth, int dstHeight)
+    {
+        if (srcWidth <= 0 || srcHeight <= 0 || dstWidth <= 0 || dstHeight <= 0)
+        {
+            return new RawRect(0, 0, Math.Max(1, dstWidth), Math.Max(1, dstHeight));
+        }
+
+        // Preserve 100% uncropped game frame and cap aspect expansion at 8% to avoid overstretching.
+        const double maxStretchRatio = 1.08;
+        RawRect fit = ComputeAspectFitRect(srcWidth, srcHeight, dstWidth, dstHeight);
+        int fitW = fit.Right - fit.Left;
+        int fitH = fit.Bottom - fit.Top;
+
+        if (fitH < dstHeight)
+        {
+            int softH = Math.Min(dstHeight, (int)Math.Round(fitH * maxStretchRatio));
+            int top = (dstHeight - softH) / 2;
+            return new RawRect(0, top, dstWidth, top + softH);
+        }
+
+        if (fitW < dstWidth)
+        {
+            int softW = Math.Min(dstWidth, (int)Math.Round(fitW * maxStretchRatio));
+            int left = (dstWidth - softW) / 2;
+            return new RawRect(left, 0, left + softW, dstHeight);
+        }
+
+        return fit;
     }
 
     public static RawRect ComputeAspectFillSourceRect(int srcWidth, int srcHeight, int dstWidth, int dstHeight)

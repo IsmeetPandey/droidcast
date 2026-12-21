@@ -14,10 +14,10 @@ public sealed class StreamProfileSelectorTests
             cpuCores: 8,
             isWireless: false);
 
-        Assert.Equal(640, profile.MaxSize);
-        Assert.Equal(90, profile.MaxFps);
-        Assert.Equal(3_000_000, profile.BitRate);
-        Assert.Equal("h265", profile.PreferredCodec);
+        Assert.Equal(1280, profile.MaxSize);
+        Assert.Equal(60, profile.MaxFps);
+        Assert.Equal(5_000_000, profile.BitRate);
+        Assert.Equal("h264", profile.PreferredCodec);
     }
 
     [Fact]
@@ -29,9 +29,10 @@ public sealed class StreamProfileSelectorTests
             cpuCores: 8,
             isWireless: false);
 
-        Assert.Equal(896, wired.MaxSize);
-        Assert.Equal(90, wired.MaxFps);
-        Assert.Equal(4_500_000, wired.BitRate);
+        Assert.Equal(1920, wired.MaxSize);
+        Assert.Equal(60, wired.MaxFps);
+        Assert.Equal(8_000_000, wired.BitRate);
+        Assert.Equal("h264", wired.PreferredCodec);
 
         var wireless = StreamProfileSelector.Select(
             boardPlatform: "lahaina",
@@ -39,7 +40,7 @@ public sealed class StreamProfileSelectorTests
             cpuCores: 8,
             isWireless: true);
 
-        Assert.Equal(896, wireless.MaxSize);
-        Assert.Equal(3_000_000, wireless.BitRate);
+        Assert.Equal(1920, wireless.MaxSize);
+        Assert.Equal(5_000_000, wireless.BitRate);
     }
 }
