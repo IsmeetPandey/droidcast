@@ -52,6 +52,7 @@ public sealed unsafe class D3D11VideoPipeline : IDisposable
     private double _smoothedRenderFps = 60.0;
     private double _smoothedCaptureFps = 60.0;
     private uint _activeCodecId = ScrcpyFrameParser.CodecH264;
+    private bool _stretchToFill;
     private FrameTimingSnapshot _lastSnapshot;
     private bool _disposed;
 
@@ -347,6 +348,21 @@ public sealed unsafe class D3D11VideoPipeline : IDisposable
         _vpOutputView = _videoDevice.CreateVideoProcessorOutputView(backBuffer, _vpEnum, outDesc);
     }
 
+    public void SetStretchToFill(bool stretchToFill)
+    {
+        lock (_sync)
+        {
+            if (_stretchToFill == stretchToFill)
+            {
+                return;
+            }
+
+            _stretchToFill = stretchToFill;
+            _lastDstWidth = 0;
+            _lastDstHeight = 0;
+        }
+    }
+
     public void ConfigureCodec(uint codecId)
     {
         lock (_sync)
@@ -524,7 +540,9 @@ public sealed unsafe class D3D11VideoPipeline : IDisposable
             _width != _lastDstWidth || _height != _lastDstHeight)
         {
             var sourceRect = new RawRect(0, 0, frameWidth, frameHeight);
-            var destRect = ComputeAspectFitRect(frameWidth, frameHeight, _width, _height);
+            var destRect = _stretchToFill
+                ? new RawRect(0, 0, _width, _height)
+                : ComputeAspectFitRect(frameWidth, frameHeight, _width, _height);
             var outputRect = new RawRect(0, 0, _width, _height);
 
             _videoContext!.VideoProcessorSetStreamSourceRect(_videoProcessor!, 0, true, sourceRect);

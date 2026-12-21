@@ -47,6 +47,7 @@ public partial class MainWindow : Window
     private Task? _deviceTrackerTask;
     private Task? _reconnectTask;
     private DispatcherTimer? _diagTimer;
+    private DispatcherTimer? _cursorIdleTimer;
     private bool _pipelineInitialized;
     private string? _pipelineUnavailableStatus;
     private bool _isWirelessActionRunning;
@@ -91,7 +92,12 @@ public partial class MainWindow : Window
         VideoViewport.SizeChanged += (_, _) => SyncDiagnosticsPopup();
         StateChanged += (_, _) => SyncDiagnosticsPopup();
         Activated += (_, _) => SyncDiagnosticsPopup();
-        Deactivated += (_, _) => SyncDiagnosticsPopup();
+        Deactivated += (_, _) =>
+        {
+            VideoHost.SetCursorHidden(false);
+            SyncDiagnosticsPopup();
+        };
+        MouseMove += (_, _) => VideoHost.NotifyMouseActivity();
     }
 
     private void OnViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
@@ -153,6 +159,20 @@ public partial class MainWindow : Window
             _diagTimer.Start();
         }
 
+        _cursorIdleTimer = new DispatcherTimer(DispatcherPriority.Background, Dispatcher)
+        {
+            Interval = TimeSpan.FromMilliseconds(500)
+        };
+        _cursorIdleTimer.Tick += (_, _) =>
+        {
+            bool shouldHide = IsActive &&
+                              WindowState != WindowState.Minimized &&
+                              !_viewModel.IsDrawerOpen &&
+                              Environment.TickCount64 - VideoHost.LastMouseActivityTick >= 2000;
+            VideoHost.SetCursorHidden(shouldHide);
+        };
+        _cursorIdleTimer.Start();
+
         SyncDiagnosticsPopup();
         _deviceTrackerTask = RunDeviceTrackingLoopAsync(_appCts.Token);
     }
@@ -166,6 +186,8 @@ public partial class MainWindow : Window
 
         _pipelineInitialized = false;
         _diagTimer?.Stop();
+        _cursorIdleTimer?.Stop();
+        VideoHost.SetCursorHidden(false);
         DiagnosticsPopup.IsOpen = false;
         ExitFullscreenPopup.IsOpen = false;
 
@@ -542,7 +564,7 @@ public partial class MainWindow : Window
         {
             try
             {
-                await Task.Delay(TimeSpan.FromMilliseconds(3500), token).ConfigureAwait(false);
+                await Task.Delay(TimeSpan.FromMilliseconds(5000), token).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -806,9 +828,11 @@ public partial class MainWindow : Window
             }
             WindowStyle = WindowStyle.None;
             WindowState = WindowState.Maximized;
+            _pipeline.SetStretchToFill(true);
         }
         else
         {
+            _pipeline.SetStretchToFill(false);
             WindowStyle = _preFullscreenWindowStyle;
             WindowState = _preFullscreenWindowState;
         }
@@ -1358,24 +1382,47 @@ public partial class MainWindow : Window
             }
 
             await UpdateUiAsync(() => _viewModel.StatusText = $"Stream interrupted ({reason}); reconnecting...").ConfigureAwait(false);
-            await Task.Delay(TimeSpan.FromMilliseconds(800), ct).ConfigureAwait(false);
-
-            bool stillConnected;
-            lock (_lifecycleLock)
+            for (int attempt = 1; attempt <= 10 && !ct.IsCancellationRequested; attempt++)
             {
-                stillConnected = string.Equals(_activeSessionSerial, serial, StringComparison.Ordinal) &&
-                                 _lifecycle.CurrentState is DeviceConnectionState.UsbConnected or DeviceConnectionState.WirelessConnected;
-            }
+                await Task.Delay(TimeSpan.FromMilliseconds(attempt == 1 ? 600 : 1500), ct).ConfigureAwait(false);
 
-            if (!stillConnected || ct.IsCancellationRequested)
-            {
-                return;
-            }
+                bool stillConnected;
+                lock (_lifecycleLock)
+                {
+                    stillConnected =
+                        (_activeSessionSerial is null || string.Equals(_activeSessionSerial, serial, StringComparison.Ordinal)) &&
+                        _lifecycle.CurrentState is DeviceConnectionState.UsbConnected or DeviceConnectionState.WirelessConnected;
+                }
 
-            await StopMirroringSessionAsync().ConfigureAwait(false);
-            if (!ct.IsCancellationRequested)
-            {
+                if (!stillConnected || ct.IsCancellationRequested)
+                {
+                    return;
+                }
+
+                if (IsWirelessSerial(serial))
+                {
+                    _ = await _adb.ConnectAsync(serial, ct).ConfigureAwait(false);
+                }
+
+                await StopMirroringSessionAsync().ConfigureAwait(false);
+                if (ct.IsCancellationRequested)
+                {
+                    return;
+                }
+
                 await StartMirroringSessionAsync(serial, ct).ConfigureAwait(false);
+
+                bool live;
+                lock (_lifecycleLock)
+                {
+                    live = string.Equals(_activeSessionSerial, serial, StringComparison.Ordinal) &&
+                           _sessionHost is not null;
+                }
+
+                if (live)
+                {
+                    return;
+                }
             }
         }
         catch (OperationCanceledException)
