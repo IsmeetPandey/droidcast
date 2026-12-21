@@ -51,6 +51,7 @@ public partial class MainWindow : Window
     private string? _pipelineUnavailableStatus;
     private bool _isWirelessActionRunning;
     private bool _isPackageActionRunning;
+    private int _isReconnecting;
     private int _closed;
     private WindowState _preFullscreenWindowState = WindowState.Normal;
     private WindowStyle _preFullscreenWindowStyle = WindowStyle.SingleBorderWindow;
@@ -102,6 +103,7 @@ public partial class MainWindow : Window
         else if (e.PropertyName == nameof(MainViewModel.IsFullscreen))
         {
             ApplyFullscreenWindowChrome(_viewModel.IsFullscreen);
+            SyncDiagnosticsPopup();
         }
         else if (e.PropertyName == nameof(MainViewModel.ActiveSerial) &&
                  string.IsNullOrEmpty(_viewModel.ActiveSerial))
@@ -165,6 +167,7 @@ public partial class MainWindow : Window
         _pipelineInitialized = false;
         _diagTimer?.Stop();
         DiagnosticsPopup.IsOpen = false;
+        ExitFullscreenPopup.IsOpen = false;
 
         _appCts?.Cancel();
         CancelPendingDisconnectDebounce();
@@ -316,13 +319,20 @@ public partial class MainWindow : Window
         if (!shouldShow)
         {
             DiagnosticsPopup.IsOpen = false;
-            return;
+        }
+        else
+        {
+            DiagnosticsPopup.IsOpen = true;
+            double offset = DiagnosticsPopup.HorizontalOffset;
+            DiagnosticsPopup.HorizontalOffset = offset + 0.1;
+            DiagnosticsPopup.HorizontalOffset = offset;
         }
 
-        DiagnosticsPopup.IsOpen = true;
-        double offset = DiagnosticsPopup.HorizontalOffset;
-        DiagnosticsPopup.HorizontalOffset = offset + 0.1;
-        DiagnosticsPopup.HorizontalOffset = offset;
+        bool showExitFullscreen = _viewModel.IsFullscreen &&
+                                  IsLoaded &&
+                                  WindowState != WindowState.Minimized &&
+                                  IsActive;
+        ExitFullscreenPopup.IsOpen = showExitFullscreen;
     }
 
     private async Task RunDeviceTrackingLoopAsync(CancellationToken ct)
@@ -789,6 +799,11 @@ public partial class MainWindow : Window
         {
             _preFullscreenWindowState = WindowState;
             _preFullscreenWindowStyle = WindowStyle;
+            if (WindowState == WindowState.Maximized)
+            {
+                // Force WPF to recalculate full-monitor work area so taskbar is covered.
+                WindowState = WindowState.Normal;
+            }
             WindowStyle = WindowStyle.None;
             WindowState = WindowState.Maximized;
         }
@@ -798,6 +813,9 @@ public partial class MainWindow : Window
             WindowState = _preFullscreenWindowState;
         }
     }
+
+    private void OnToggleFullscreenClick(object sender, RoutedEventArgs e) =>
+        _viewModel.ToggleFullscreen();
 
     private async void OnGoWirelessClick(object sender, RoutedEventArgs e)
     {
@@ -1321,31 +1339,40 @@ public partial class MainWindow : Window
             return;
         }
 
-        string? currentSerial;
-        lock (_lifecycleLock)
-        {
-            currentSerial = _activeSessionSerial;
-        }
-
-        if (!string.Equals(currentSerial, serial, StringComparison.Ordinal))
+        if (Interlocked.CompareExchange(ref _isReconnecting, 1, 0) != 0)
         {
             return;
         }
 
-        await UpdateUiAsync(() => _viewModel.StatusText = $"Stream interrupted ({reason}); reconnecting...").ConfigureAwait(false);
         try
         {
-            await Task.Delay(TimeSpan.FromMilliseconds(800), ct).ConfigureAwait(false);
-            await _sessionGate.WaitAsync(ct).ConfigureAwait(false);
-            try
+            string? currentSerial;
+            lock (_lifecycleLock)
             {
-                await StopMirroringSessionUnlockedAsync().ConfigureAwait(false);
-            }
-            finally
-            {
-                _sessionGate.Release();
+                currentSerial = _activeSessionSerial;
             }
 
+            if (!string.Equals(currentSerial, serial, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            await UpdateUiAsync(() => _viewModel.StatusText = $"Stream interrupted ({reason}); reconnecting...").ConfigureAwait(false);
+            await Task.Delay(TimeSpan.FromMilliseconds(800), ct).ConfigureAwait(false);
+
+            bool stillConnected;
+            lock (_lifecycleLock)
+            {
+                stillConnected = string.Equals(_activeSessionSerial, serial, StringComparison.Ordinal) &&
+                                 _lifecycle.CurrentState is DeviceConnectionState.UsbConnected or DeviceConnectionState.WirelessConnected;
+            }
+
+            if (!stillConnected || ct.IsCancellationRequested)
+            {
+                return;
+            }
+
+            await StopMirroringSessionAsync().ConfigureAwait(false);
             if (!ct.IsCancellationRequested)
             {
                 await StartMirroringSessionAsync(serial, ct).ConfigureAwait(false);
@@ -1357,6 +1384,10 @@ public partial class MainWindow : Window
         catch (Exception ex)
         {
             await UpdateUiAsync(() => _viewModel.StatusText = $"Reconnect pending ({ex.Message})").ConfigureAwait(false);
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _isReconnecting, 0);
         }
     }
 
