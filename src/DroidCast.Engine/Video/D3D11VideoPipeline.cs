@@ -538,9 +538,7 @@ public sealed unsafe class D3D11VideoPipeline : IDisposable
         if (frameWidth != _lastSrcWidth || frameHeight != _lastSrcHeight ||
             _width != _lastDstWidth || _height != _lastDstHeight)
         {
-            var sourceRect = _aspectFill
-                ? ComputeAspectFillSourceRect(frameWidth, frameHeight, _width, _height)
-                : new RawRect(0, 0, frameWidth, frameHeight);
+            var sourceRect = new RawRect(0, 0, frameWidth, frameHeight);
             var destRect = _aspectFill
                 ? new RawRect(0, 0, _width, _height)
                 : ComputeAspectFitRect(frameWidth, frameHeight, _width, _height);
@@ -601,7 +599,7 @@ public sealed unsafe class D3D11VideoPipeline : IDisposable
         return new RawRect(0, top, srcWidth, top + cropHeight);
     }
 
-    private static RawRect ComputeAspectFitRect(int srcWidth, int srcHeight, int dstWidth, int dstHeight)
+    public static RawRect ComputeAspectFitRect(int srcWidth, int srcHeight, int dstWidth, int dstHeight)
     {
         if (srcWidth <= 0 || srcHeight <= 0 || dstWidth <= 0 || dstHeight <= 0)
         {
