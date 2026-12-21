@@ -15,7 +15,7 @@ public sealed class StreamProfileSelectorTests
             isWireless: false);
 
         Assert.Equal(864, profile.MaxSize);
-        Assert.Equal(60, profile.MaxFps);
+        Assert.Equal(90, profile.MaxFps);
         Assert.Equal(4_500_000, profile.BitRate);
         Assert.Equal("h265", profile.PreferredCodec);
     }
@@ -30,7 +30,7 @@ public sealed class StreamProfileSelectorTests
             isWireless: false);
 
         Assert.Equal(1280, wired.MaxSize);
-        Assert.Equal(60, wired.MaxFps);
+        Assert.Equal(90, wired.MaxFps);
         Assert.Equal(8_000_000, wired.BitRate);
 
         var wireless = StreamProfileSelector.Select(

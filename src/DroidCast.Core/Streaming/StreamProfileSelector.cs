@@ -26,14 +26,14 @@ public static class StreamProfileSelector
         {
             return new StreamProfile(
                 MaxSize: 864,
-                MaxFps: 60,
+                MaxFps: 90,
                 BitRate: isWireless ? 3_000_000 : 4_500_000,
                 PreferredCodec: "h265");
         }
 
         return new StreamProfile(
             MaxSize: 1280,
-            MaxFps: 60,
+            MaxFps: 90,
             BitRate: isWireless ? 5_000_000 : 8_000_000,
             PreferredCodec: "h265");
     }
